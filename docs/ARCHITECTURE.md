@@ -5,7 +5,7 @@ DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启�
 | 文件 | 职责 |
 | --- | --- |
 | `Main.swift` | AppKit 生命周期、窗口、菜单栏、启动授权引导 |
-| `Views.swift` / `Model.swift` | SwiftUI 页面、交互状态和本地任务请求 |
+| `UI/` / `Model.swift` | SwiftUI 页面、Apple 原生组件、交互状态和本地任务请求 |
 | `Core.swift` | 原子 JSON、任务进度、操作锁、系统命令、目录清单与 SHA-256 |
 | `Catalog.swift` | 按应用标识和容器扫描应用与候选数据目录 |
 | `Migration.swift` | 单目录迁移、切换、挂载、还原、原件清理的持久检查点 |

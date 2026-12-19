@@ -751,4 +751,114 @@ final class RegressionTests: XCTestCase {
         try writeObject(["pid": Int64(999_999), "updated_ns": stamp(), "native": true], to: runtime.appendingPathComponent("service.json"))
         XCTAssertFalse(model.agentRecentlyAlive(), "dead PID must trigger immediate kickstart even if service.json is fresh")
     }
+
+    func testBatchUnmountIsolatesFailuresAndRetainedMetadataIncludesVolume() throws {
+        final class SelectiveUnmountSystem: NativeSystem {
+            let runningBundle: String
+            var detached: [String] = []
+            init(runningBundle: String) { self.runningBundle = runningBundle }
+            override func running(_ app: Object) -> Bool { app.s("bundle_id") == runningBundle }
+            override func isMountPoint(_ path: String) -> Bool { false }
+            override func detach(_ path: String) throws { detached.append(path) }
+        }
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let store = try NativeStore(base.appendingPathComponent("meta"))
+        let engine = NativeEngine(store)
+        let guardA = base.appendingPathComponent("data/a/mount").path
+        let guardB = base.appendingPathComponent("data/b/mount").path
+        try privateDirectory(URL(fileURLWithPath: guardA).deletingLastPathComponent())
+        try privateDirectory(URL(fileURLWithPath: guardB).deletingLastPathComponent())
+        let inodeA = try engine.makeGuard(guardA)
+        let inodeB = try engine.makeGuard(guardB)
+        defer {
+            try? engine.removeGuard(guardA, inode: inodeA)
+            try? engine.removeGuard(guardB, inode: inodeB)
+        }
+        store.apps = [
+            "idle": ["name": "IdleApp", "bundle_id": "org.fixture.idle", "app_path": "/Applications/Idle.app", "mount_point": guardA, "volume_uuid": "DISK-A", "volume_name": "SSD-A", "folder": "Cache/Idle", "capacity_gib": 128, "enabled": true],
+            "busy": ["name": "BusyApp", "bundle_id": "org.fixture.busy", "app_path": "/Applications/Busy.app", "mount_point": guardB, "volume_uuid": "DISK-A", "volume_name": "SSD-A", "folder": "Cache/Busy", "capacity_gib": 128, "enabled": true],
+            "restored": ["name": "RestoredApp", "bundle_id": "org.fixture.restored", "app_path": "/Applications/Restored.app", "mount_point": base.appendingPathComponent("data/r/mount").path, "volume_uuid": "DISK-B", "volume_name": "SSD-B", "folder": "Cache/Restored", "capacity_gib": 128, "enabled": false]
+        ]
+        let backupDir = base.appendingPathComponent("archived-orig")
+        try privateDirectory(backupDir)
+        store.records = [
+            "idle": ["id": "rec-idle", "phase": "active", "source": guardA, "guard_inode": inodeA],
+            "busy": ["id": "rec-busy", "phase": "active", "source": guardB, "guard_inode": inodeB],
+            "restored": ["id": "rec-restored", "phase": "rolled_back", "source": base.appendingPathComponent("data/r/mount").path, "verification": ["bytes": Int64(2048)]]
+        ]
+        store.state["archives"] = [
+            "arch-1": [
+                "app_id": "old",
+                "app": ["name": "OldApp", "bundle_id": "org.fixture.old", "app_path": "/Applications/Old.app", "volume_uuid": "DISK-C", "volume_name": "SSD-C", "folder": "Cache/Old"],
+                "record": ["id": "arch-1", "phase": "rolled_back", "original": backupDir.path, "verification": ["bytes": Int64(4096)]]
+            ]
+        ]
+        try store.save()
+
+        let system = SelectiveUnmountSystem(runningBundle: "org.fixture.busy")
+        let service = try NativeService(root: store.root, runtime: base.appendingPathComponent("runtime"), system: system)
+        let result = try service.execute("unmount", values: ["app_ids": ["idle", "busy"], "confirmed": true], task: NativeTask("unmount")) as? Object
+        XCTAssertEqual(result?.o("idle").b("ok"), true)
+        XCTAssertEqual(result?.o("busy").b("ok"), false)
+        XCTAssertEqual(result?.o("busy").s("reason"), "app_running")
+
+        let cancelledTask = NativeTask("unmount")
+        cancelledTask.cancel()
+        XCTAssertThrowsError(try service.execute("unmount", values: ["app_ids": ["idle"], "confirmed": true], task: cancelledTask)) { error in
+            XCTAssertEqual((error as? DBError)?.reason, "stopped")
+        }
+
+        let retained = try service.retainedCopies(try NativeStore(store.root))
+        let restoredCopy = retained.first { $0.s("id") == "restored" }
+        XCTAssertEqual(restoredCopy?.s("volume_uuid"), "DISK-B")
+        XCTAssertEqual(restoredCopy?.s("volume_name"), "SSD-B")
+        XCTAssertEqual(restoredCopy?.s("app_path"), "/Applications/Restored.app")
+
+        let archived = service.archivedBackups(try NativeStore(store.root))
+        XCTAssertEqual(archived.first?.s("app_path"), "/Applications/Old.app")
+        XCTAssertEqual(archived.first?.s("bundle_id"), "org.fixture.old")
+    }
+
+    func testWorkspaceModelGroupingsFormattingAndNonHijackingActions() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let runtime = base.appendingPathComponent("runtime")
+        try privateDirectory(runtime.appendingPathComponent("inbox"))
+        try writeObject(["pid": Int64(getpid()), "updated_ns": stamp(), "native": true], to: runtime.appendingPathComponent("service.json"))
+
+        let model = BridgeModel(root: base, runtime: runtime)
+        model.apps = [
+            BridgeApp(value: ["id": "migrated-a", "name": "Beta", "migration_state": "migrated", "can_delete_original": true, "original_retained": true, "backup_bytes": 1000]),
+            BridgeApp(value: ["id": "pending-a", "name": "Alpha", "migration_state": "pending"]),
+            BridgeApp(value: ["id": "incomplete-a", "name": "Gamma", "migration_state": "incomplete"]),
+            BridgeApp(value: ["id": "unmigrated-a", "name": "Delta", "migration_state": "unmigrated"])
+        ]
+        XCTAssertEqual(model.managedApps.map(\.id), ["incomplete-a", "pending-a", "migrated-a"])
+        XCTAssertEqual(model.attentionApps.map(\.id).sorted(), ["incomplete-a", "pending-a"])
+        XCTAssertEqual(model.activeOriginalBackupApps.map(\.id), ["migrated-a"])
+        XCTAssertEqual(model.reclaimableItemCount, 1)
+
+        model.filter = "attention"
+        XCTAssertEqual(Set(model.visibleApps.map(\.id)), ["incomplete-a", "pending-a"])
+
+        model.selectPage("storage")
+        model.perform("mount", app: model.apps[0])
+        XCTAssertEqual(model.page, "storage", "lightweight actions must not hijack navigation to tasks")
+
+        XCTAssertEqual(formattedDuration(45), "45 秒")
+        XCTAssertEqual(formattedDuration(142), "2 分 22 秒")
+        XCTAssertEqual(formattedDuration(3725), "1 小时 02 分")
+        let home = nativeFM.homeDirectoryForCurrentUser.path
+        XCTAssertEqual(abbreviatedPath(home + "/Library/Application Support/Demo"), "~/Library/Application Support/Demo")
+
+        let taskA: Object = ["id": "task-a", "action": "mount", "phase": "complete", "label": "挂载完成"]
+        let taskB: Object = ["id": "task-b", "action": "migrate", "phase": "running", "label": "复制中"]
+        model.previewMode = true
+        model.tasks = [BridgeTask(value: taskA), BridgeTask(value: taskB)]
+        model.selectTask("task-b")
+        XCTAssertEqual(model.taskDetail.s("id"), "task-b")
+        model.selectTask("task-a")
+        XCTAssertEqual(model.taskDetail.s("id"), "task-a")
+    }
 }

@@ -173,7 +173,8 @@ final class NativeService {
             guard let item = value as? Object else { return nil }
             let record = item.o("record")
             guard !record.b("original_deleted"), isDirectory(record.s("original")) else { return nil }
-            return ["id": id, "name": item.o("app").s("name"), "archived": true, "original_retained": true,
+            let app = item.o("app")
+            return ["id": id, "name": app.s("name"), "app_path": app.s("app_path"), "bundle_id": app.s("bundle_id"), "archived": true, "original_retained": true,
                     "backup_bytes": record.o("verification").n("bytes"), "paths": [["original": record.s("original"), "original_retained": true]]]
         }
     }
@@ -299,12 +300,18 @@ final class NativeService {
         for key in store.apps.keys {
             let record = store.records.o(key)
             if record.s("phase") == "rolled_back" && !record.b("retained_image_deleted") {
-                values.append(["id": key, "app_id": groupID(key, app: store.apps.o(key)), "name": store.apps.o(key).s("name"), "folder": store.apps.o(key).s("folder"), "bytes": record.o("verification").n("bytes"), "archived": false])
+                let app = store.apps.o(key)
+                values.append(["id": key, "app_id": groupID(key, app: app), "name": app.s("name"), "app_path": app.s("app_path"), "folder": app.s("folder"),
+                               "volume_uuid": app.s("volume_uuid"), "volume_name": app.s("volume_name", "外置硬盘"),
+                               "bytes": record.o("verification").n("bytes"), "archived": false])
             }
         }
         for (id, value) in store.state.o("archives") {
             guard let value = value as? Object, !value.o("record").b("retained_image_deleted") else { continue }
-            values.append(["id": id, "app_id": value.s("app_id"), "name": value.o("app").s("name"), "folder": value.o("app").s("folder"), "bytes": value.o("record").o("verification").n("bytes"), "archived": true])
+            let app = value.o("app")
+            values.append(["id": id, "app_id": value.s("app_id"), "name": app.s("name"), "app_path": app.s("app_path"), "folder": app.s("folder"),
+                           "volume_uuid": app.s("volume_uuid"), "volume_name": app.s("volume_name", "外置硬盘"),
+                           "bytes": value.o("record").o("verification").n("bytes"), "archived": true])
         }
         return values
     }
@@ -338,7 +345,42 @@ final class NativeService {
             }
             let free = freeBytes(nativeFM.homeDirectoryForCurrentUser.path)
             return ["app_id": id, "bytes": amount, "free": free, "enough_space": free >= amount + 512 * 1024 * 1024, "paths": keys.map { store.apps.o($0).s("mount_point") }]
-        case "rollback", "recover", "confirm", "delete_original", "unmount":
+        case "unmount":
+            guard values.b("confirmed") else { throw DBError("卸载尚未确认。") }
+            let store = try NativeStore(root), engine = NativeEngine(store, system: system, task: task)
+            if let ids = values["app_ids"] as? [String] {
+                var results: Object = [:]
+                for (index, id) in ids.enumerated() {
+                    try task.check()
+                    let keys = groupKeys(store, id)
+                    guard !keys.isEmpty else { continue }
+                    let name = store.apps.o(keys[0]).s("name")
+                    task.identify(id, name)
+                    task.merge(["path_index": index + 1, "path_total": ids.count])
+                    do {
+                        try withMutation(appID: id) {
+                            try task.begin("安全卸载 " + name)
+                            for key in keys { try engine.unmount(key) }
+                            _ = stateLock.locked { suspended.insert(id) }
+                        }
+                        results[id] = ["name": name, "ok": true, "phase": "complete", "message": "已安全卸载"]
+                    } catch let err as DBError where err.reason == "stopped" {
+                        throw err
+                    } catch {
+                        let err = error as? DBError ?? DBError(error.localizedDescription)
+                        results[id] = ["name": name, "ok": false, "phase": "failed", "reason": err.reason, "message": err.localizedDescription]
+                    }
+                    task.merge(["results": results])
+                }
+                return results
+            }
+            let id = values.s("app_id"), keys = groupKeys(store, id)
+            guard !keys.isEmpty else { throw DBError("应用迁移记录不存在。") }
+            task.identify(id, store.apps.o(keys[0]).s("name"))
+            for key in keys { try engine.unmount(key) }
+            _ = stateLock.locked { suspended.insert(id) }
+            return ["app_id": id]
+        case "rollback", "recover", "confirm", "delete_original":
             let store = try NativeStore(root), id = values.s("app_id"), keys = groupKeys(store, id), engine = NativeEngine(store, system: system, task: task)
             guard !keys.isEmpty else { throw DBError("应用迁移记录不存在。") }
             task.identify(id, store.apps.o(keys[0]).s("name"))
@@ -357,11 +399,6 @@ final class NativeService {
             if action == "delete_original" {
                 guard values.s("phrase") == deletionConfirmation else { throw DBError("请输入「确认删除」，未清理。") }
                 for key in keys where isDirectory(store.records.o(key).s("original")) { _ = try engine.deleteOriginal(key) }
-            }
-            if action == "unmount" {
-                guard values.b("confirmed") else { throw DBError("卸载尚未确认。") }
-                for key in keys { try engine.unmount(key) }
-                _ = stateLock.locked { suspended.insert(id) }
             }
             return ["app_id": id]
         case "app_settings":
@@ -414,11 +451,13 @@ final class NativeService {
             let old = try readObject(runtime.appendingPathComponent("tasks/" + safeTaskID(values.s("task_id")) + ".json"))
             guard ["failed", "stopped", "interrupted"].contains(old.s("phase")), !old.s("action").hasPrefix("delete_") else { throw DBError("此任务需要重新确认操作。") }
             let retry = old.o("retry")
-            if old.s("action") == "mount" {
+            if old.s("action") == "mount" || (old.s("action") == "unmount" && old.o("values")["app_ids"] is [String]) {
                 let results = old.o("results").isEmpty ? old.o("result") : old.o("results")
                 let failed = results.keys.filter { !results.o($0).b("ok") }
                 guard !failed.isEmpty else { throw DBError("没有需要重试的失败项。") }
-                return ["task_id": submit("mount", values: ["app_ids": failed])]
+                var nextValues: Object = ["app_ids": failed]
+                if old.s("action") == "unmount" { nextValues["confirmed"] = true }
+                return ["task_id": submit(old.s("action"), values: nextValues)]
             }
             return ["task_id": submit(retry.s("action", old.s("action")), values: retry.isEmpty ? old.o("values") : retry.o("values"))]
         case "probe":
@@ -469,7 +508,7 @@ final class NativeService {
                     } else {
                         result = try work()
                     }
-                    if ["mount", "prepare_launch"].contains(action), let result = result as? Object {
+                    if (["mount", "prepare_launch"].contains(action) || (action == "unmount" && values["app_ids"] is [String])), let result = result as? Object {
                         task.merge(["results": result])
                         let failed = result.values.compactMap { $0 as? Object }.filter { !$0.b("ok") }
                         if !failed.isEmpty { throw DBError(failed.map { $0.s("message") }.joined(separator: "；")) }
