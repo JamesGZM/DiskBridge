@@ -2,16 +2,19 @@ import AppKit
 import SwiftUI
 import Darwin
 
-final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let model: BridgeModel
     let application: URL
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
     var window: NSWindow?, settingsWindow: NSWindow?
     var instanceLock: NativeLock?
-    var timer: Timer?, lastMenu = Date.distantPast
+    var animationTimer: Timer?
+    var runtimeWatcher: DispatchSourceFileSystemObject?
     var spin: CGFloat = 0, exitingWhenSafe = false
     var menuTracking = false, duplicateInstance = false
+    var lastStatusKey = "", currentStatusTitle = "待命"
+    var iconCache: [String: NSImage] = [:]
     init(root: URL, runtime: URL, application: URL) {
         model = BridgeModel(root: root, runtime: runtime); self.application = application; super.init()
         model.openSettings = { [weak self] in self?.showSettings() }
@@ -21,6 +24,13 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.onAuthorizationRequired = { [weak self] in
             DispatchQueue.main.async { self?.showManager(); self?.authorize() }
         }
+        model.onStatusChanged = { [weak self] in
+            DispatchQueue.main.async { self?.updateStatusItem() }
+        }
+    }
+    deinit {
+        animationTimer?.invalidate()
+        runtimeWatcher?.cancel()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -31,11 +41,32 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         buildMainMenu(); status.menu = menu; menu.delegate = self
         status.button?.title = ""
+        startRuntimeWatcher()
         registration()
-        model.refresh()
-        let tick = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(tick, forMode: .common); timer = tick
+        updateStatusItem()
         if !CommandLine.arguments.contains("--background") { showManager() }
+    }
+    func startRuntimeWatcher() {
+        try? privateDirectory(model.runtime)
+        let fd = Darwin.open(model.runtime.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+        source.setEventHandler { [weak self] in self?.checkShowWindowSignal() }
+        source.setCancelHandler { close(fd) }
+        runtimeWatcher = source
+        source.resume()
+        checkShowWindowSignal()
+    }
+    func checkShowWindowSignal() {
+        let command = model.runtime.appendingPathComponent("show-window.json")
+        if exists(command.path) { try? nativeFM.removeItem(at: command); showManager() }
+    }
+    func appIcon(for path: String) -> NSImage {
+        if let cached = iconCache[path] { return cached }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        image.size = NSSize(width: 18, height: 18)
+        iconCache[path] = image
+        return image
     }
     func buildMainMenu() {
         let bar = NSMenu(), applicationMenu = NSMenu(), holder = NSMenuItem()
@@ -57,27 +88,41 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     self.model.send("probe") { response in
                         if response.o("result").b("passed") { self.model.authorization(false); self.model.error = "" }
-                        self.model.refresh()
+                        self.model.refreshStatus()
                     }
                 }
             }
-            catch { DispatchQueue.main.async { self.model.error = error.localizedDescription; self.model.needsAuthorization = (error as? DBError)?.reason == "authorization" } }
+            catch { DispatchQueue.main.async { self.model.error = error.localizedDescription; self.model.needsAuthorization = (error as? DBError)?.reason == "authorization"; self.updateStatusItem() } }
         }
     }
     @objc func showManager() {
         if window == nil {
             let value = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             value.title = "盘桥"; value.toolbarStyle = .unifiedCompact
+            value.delegate = self
             value.contentView = NSHostingView(rootView: BridgeView(model: model)); value.isReleasedWhenClosed = false; value.center(); window = value
         }
         window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        model.setWindowVisible(true)
     }
     func showSettings() {
         if settingsWindow == nil {
             let value = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 470), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            value.delegate = self
             value.title = "盘桥设置"; value.contentView = NSHostingView(rootView: BridgeSettingsView(model: model)); value.isReleasedWhenClosed = false; value.center(); settingsWindow = value
         }
         settingsWindow?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSWindow else { return }
+        if closed === window {
+            window?.contentView = nil
+            window = nil
+            model.setWindowVisible(false)
+        } else if closed === settingsWindow {
+            settingsWindow?.contentView = nil
+            settingsWindow = nil
+        }
     }
     @objc func settingsAction() { showSettings() }
     func authorize() {
@@ -102,15 +147,14 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.model.error = ""; self.model.needsAuthorization = false
                     self.model.send("probe") { response in
                         if response.o("result").b("passed") { self.model.error = ""; self.model.authorization(false) }
-                        self.model.refresh()
+                        self.model.refreshStatus()
                     }
                 }
             } catch { DispatchQueue.main.async { self.model.error = error.localizedDescription } }
         }
     }
-    func tick() {
-        let command = model.runtime.appendingPathComponent("show-window.json")
-        if exists(command.path) { try? nativeFM.removeItem(at: command); showManager() }
+    func updateStatusItem() {
+        checkShowWindowSignal()
         let active = model.tasks.filter(\.active), automatic = model.automatic
         let busy = active.contains { $0.phase == "running" } || automatic.s("phase") == "running"
         let waiting = active.contains { $0.phase == "waiting" } || automatic.s("phase") == "waiting"
@@ -122,30 +166,44 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ready = !eligible.isEmpty && eligible.allSatisfy(\.mounted) && !busy && !waiting
         let unavailable = !eligible.isEmpty && !eligible.allSatisfy(\.mounted)
         let title = busy ? "正在执行任务" : waiting ? "等待处理" : failed ? "需要处理" : ready ? "挂载就绪" : unavailable ? "等待挂载" : "待命"
+        currentStatusTitle = title
         if busy {
-            spin += 0.13
-            let phase = spin
-            let image = NSImage(size: NSSize(width: 22, height: 22), flipped: false) { _ in
-                NSColor.black.setStroke()
-                let arc = NSBezierPath(); arc.lineWidth = 1.6; arc.lineCapStyle = .round
-                arc.appendArc(withCenter: NSPoint(x: 11, y: 11), radius: 8.5, startAngle: phase * 180 / .pi, endAngle: phase * 180 / .pi + 260)
-                arc.stroke(); NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil)?.draw(in: NSRect(x: 5, y: 7, width: 12, height: 8)); return true
-            }; image.isTemplate = true; status.button?.image = image
+            if animationTimer == nil {
+                let tick = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.animateBusyIcon() }
+                RunLoop.main.add(tick, forMode: .common)
+                animationTimer = tick
+            }
+            animateBusyIcon()
+            lastStatusKey = "busy"
         } else {
-            let symbol = waiting ? "clock" : failed ? "exclamationmark.circle" : ready ? "externaldrive.badge.checkmark" : unavailable ? "clock" : "externaldrive"
-            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title); image?.isTemplate = true; status.button?.image = image
+            if let animationTimer { animationTimer.invalidate(); self.animationTimer = nil }
+            let key = "\(waiting):\(failed):\(ready):\(unavailable)"
+            if key != lastStatusKey {
+                lastStatusKey = key
+                let symbol = waiting ? "clock" : failed ? "exclamationmark.circle" : ready ? "externaldrive.badge.checkmark" : unavailable ? "clock" : "externaldrive"
+                let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title); image?.isTemplate = true; status.button?.image = image
+            }
         }
         status.button?.title = ""; status.button?.toolTip = "盘桥 · " + title; status.button?.setAccessibilityLabel("盘桥，" + title)
-        if Date().timeIntervalSince(lastMenu) > 1 { refreshMenu(title); lastMenu = Date() }
         if exitingWhenSafe && !model.tasks.contains(where: \.active) { NSApp.terminate(nil) }
     }
+    func animateBusyIcon() {
+        spin += 0.13
+        let phase = spin
+        let image = NSImage(size: NSSize(width: 22, height: 22), flipped: false) { _ in
+            NSColor.black.setStroke()
+            let arc = NSBezierPath(); arc.lineWidth = 1.6; arc.lineCapStyle = .round
+            arc.appendArc(withCenter: NSPoint(x: 11, y: 11), radius: 8.5, startAngle: phase * 180 / .pi, endAngle: phase * 180 / .pi + 260)
+            arc.stroke(); NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil)?.draw(in: NSRect(x: 5, y: 7, width: 12, height: 8)); return true
+        }; image.isTemplate = true; status.button?.image = image
+    }
     func refreshMenu(_ title: String) {
-        if menuTracking { return }
         menu.removeAllItems()
         let heading = NSMenuItem(title: "盘桥 · " + title, action: nil, keyEquivalent: ""); heading.isEnabled = false; menu.addItem(heading)
         for app in model.migratedApps {
-            let item = NSMenuItem(title: app.name + " · " + (app.value.b("status_cached") ? "核对中" : app.mounted ? "已挂载" : "等待挂载"), action: #selector(openApp(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = app.id; item.image = NSWorkspace.shared.icon(forFile: app.value.s("app_path")); item.image?.size = NSSize(width: 18, height: 18); menu.addItem(item)
+            let stateText = app.value.b("status_cached") ? "核对中" : app.value.s("availability") == "busy" ? "处理中" : app.mounted ? "已挂载" : "等待挂载"
+            let item = NSMenuItem(title: app.name + " · " + stateText, action: #selector(openApp(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = app.id; item.image = appIcon(for: app.value.s("app_path")); menu.addItem(item)
         }
         if let task = model.tasks.first(where: \.active) {
             let stage = NSMenuItem(title: task.value.s("app_name") + " · " + task.value.s("label"), action: nil, keyEquivalent: ""); stage.isEnabled = false; menu.addItem(stage)
@@ -156,10 +214,15 @@ final class BridgeDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator()); let quit = NSMenuItem(title: "退出盘桥", action: #selector(quit), keyEquivalent: ""); quit.target = self; menu.addItem(quit)
     }
-    func menuWillOpen(_ menu: NSMenu) { refreshMenu(status.button?.toolTip ?? "盘桥"); menuTracking = true }
-    func menuDidClose(_ menu: NSMenu) { menuTracking = false; lastMenu = Date.distantPast }
+    func menuWillOpen(_ menu: NSMenu) {
+        menuTracking = true
+        model.poll()
+        updateStatusItem()
+        refreshMenu(currentStatusTitle)
+    }
+    func menuDidClose(_ menu: NSMenu) { menuTracking = false }
     @objc func openApp(_ sender: NSMenuItem) { if let id = sender.representedObject as? String, let app = model.apps.first(where: { $0.id == id }) { model.openApp(app) } }
-    @objc func mountAll() { model.send("mount", visible: true) { _ in self.model.refresh() } }
+    @objc func mountAll() { model.send("mount", visible: true) { _ in self.model.refreshStatus() } }
     @objc func showTasks() { model.page = "tasks"; showManager() }
     @objc func about() {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development"

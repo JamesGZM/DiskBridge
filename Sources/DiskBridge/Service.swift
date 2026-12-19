@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Darwin
+import DiskArbitration
 import UserNotifications
 
 func groupKeys(_ store: NativeStore, _ id: String) -> [String] {
@@ -23,17 +24,33 @@ final class NativeService {
     var catalogRoots: Object = [:]
     var automaticRunning = false, suspended = Set<String>()
     var automaticScope: Set<String>?, automaticPendingIDs = Set<String>(), automaticPendingAll = false
+    var mutatingAppIDs = Set<String>(), activeWriteCount = 0
+    var knownTargetConnections: Set<String>?
     let bootID: String
     init(root: URL, runtime: URL, system: NativeSystem = NativeSystem()) throws {
         self.root = root; self.runtime = runtime; self.system = system
         for folder in [runtime, runtime.appendingPathComponent("inbox"), runtime.appendingPathComponent("tasks")] { try privateDirectory(folder) }
         writers.maxConcurrentOperationCount = 1; writers.name = "DiskBridge.WriteQueue"
-        readers.maxConcurrentOperationCount = 2; readers.name = "DiskBridge.ReadQueue"
+        readers.maxConcurrentOperationCount = 3; readers.name = "DiskBridge.ReadQueue"
         if let cached = try? readObject(runtime.appendingPathComponent("catalog.json")), cached.n("version") == 1 {
             cachedApplications = cached.list("apps"); catalogRoots = cached.o("roots")
             catalogDate = Date(timeIntervalSince1970: cached.d("discovered_ns") / 1e9)
         }
         bootID = (try? system.run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], timeout: 5)).map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) } ?? String(Int(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime))
+    }
+    func withMutation<T>(appID: String?, _ work: () throws -> T) rethrows -> T {
+        let inserted = stateLock.locked { () -> Bool in
+            activeWriteCount += 1
+            if let appID, !appID.isEmpty { return mutatingAppIDs.insert(appID).inserted }
+            return false
+        }
+        defer {
+            stateLock.locked {
+                activeWriteCount = max(0, activeWriteCount - 1)
+                if inserted, let appID { mutatingAppIDs.remove(appID) }
+            }
+        }
+        return try work()
     }
     func applicationList(_ task: NativeTask, force: Bool = false) throws -> [Object] {
         try catalogLock.locked {
@@ -64,6 +81,7 @@ final class NativeService {
         for key in store.apps.keys { grouped[groupID(key, app: store.apps.o(key)), default: []].append(key) }
         var result: [Object] = []
         let sizes = (try? readObject(runtime.appendingPathComponent("sizes.json"), fallback: [:])) ?? [:]
+        system.withProbeBatch {
         for (id, keys) in grouped {
             let base = store.apps.o(keys.sorted()[0]), recordRows = keys.map { store.records.o($0) }
             var app = appsByBundle.removeValue(forKey: base.s("bundle_id")) ?? base
@@ -80,8 +98,10 @@ final class NativeService {
             app["data_location"] = allRestored ? "internal" : (allActive || pending) ? "external" : "mixed"
             app["auto_mount"] = keys.allSatisfy { store.apps.o($0).b("enabled") }
             app["auto_open"] = keys.allSatisfy { store.apps.o($0).b("auto_open") }
+            let mutating = stateLock.locked { mutatingAppIDs.contains(id) }
             var paths: [Object] = [], amount: Int64 = 0, backups: Int64 = 0, released: Int64 = 0, releaseKnown = true
-            var available = true, messages: [String] = [], amountKnown = true
+            var available = !mutating, messages: [String] = mutating ? ["正在执行挂载或数据任务"] : [], amountKnown = true
+            var liveUsed: Int64 = 0, liveUsedKnown = !allRestored && !mutating
             for key in keys.sorted() {
                 let profile = store.apps.o(key), record = store.records.o(key)
                 let originalPresent = !record.s("original").isEmpty && isDirectory(record.s("original"))
@@ -94,27 +114,47 @@ final class NativeService {
                 var row: Object = ["id": key, "source": profile.s("mount_point"), "folder": profile.s("folder"), "volume_uuid": profile.s("volume_uuid"),
                     "bytes": knownBytes as Any? ?? NSNull(), "volume_name": profile.s("volume_name", "已配置外置硬盘"), "original": record.s("original"), "original_retained": originalPresent,
                     "phase": record.s("phase", "configured"), "mounted": false]
-                do {
-                    if !record.isEmpty && record.s("phase") != "rolled_back" {
-                        let engine = NativeEngine(store, system: system, task: task)
-                        let ready = try engine.isMounted(key); row["mounted"] = ready
-                        if !ready { available = false; _ = try system.volume(profile.s("volume_uuid")); messages.append("等待挂载") }
+                if mutating {
+                    row["busy"] = true; liveUsedKnown = false
+                } else {
+                    do {
+                        if !record.isEmpty && record.s("phase") != "rolled_back" {
+                            let engine = NativeEngine(store, system: system, task: task)
+                            let ready = try engine.isMounted(key); row["mounted"] = ready
+                            if ready {
+                                if let used = system.mountedVolumeBytes([profile.s("mount_point")]) {
+                                    row["bytes"] = used; liveUsed += used
+                                } else { liveUsedKnown = false }
+                            } else {
+                                available = false; liveUsedKnown = false
+                                _ = try system.volume(profile.s("volume_uuid")); messages.append("等待挂载")
+                            }
+                        } else { liveUsedKnown = false }
+                    } catch {
+                        available = false; liveUsedKnown = false
+                        row["message"] = error.localizedDescription; row["reason"] = (error as? DBError)?.reason ?? "failed"; messages.append(error.localizedDescription)
                     }
-                } catch {
-                    available = false; row["message"] = error.localizedDescription; row["reason"] = (error as? DBError)?.reason ?? "failed"; messages.append(error.localizedDescription)
                 }
                 paths.append(row)
             }
             app["paths"] = paths; app["bytes"] = amountKnown ? amount as Any : NSNull(); app["backup_bytes"] = backups
             let measured = sizes.o(id)
-            if measured.n("version") == 2, measured.s("location") == app.s("data_location"), let bytes = measured["bytes"] as? NSNumber { app["bytes"] = bytes }
+            if liveUsedKnown && available {
+                app["bytes"] = liveUsed
+                app["bytes_live"] = true
+                app["size_note"] = "已挂载外置卷的实时空间占用（直接读取卷元数据，不扫描目录）。"
+            } else {
+                app["bytes_live"] = false
+                if measured.n("version") == 2, measured.s("location") == app.s("data_location"), let bytes = measured["bytes"] as? NSNumber { app["bytes"] = bytes }
+                app["size_note"] = measured.s("note", "已记录的迁移校验数据量；挂载后自动显示实时卷占用。")
+            }
             app["released_bytes"] = releaseKnown ? released as Any : NSNull()
-            app["mounted"] = !allRestored && available; app["availability"] = allRestored ? "internal" : available ? "ready" : "waiting"
+            app["mounted"] = !allRestored && available; app["availability"] = allRestored ? "internal" : available ? "ready" : mutating ? "busy" : "waiting"
             app["availability_note"] = Array(Set(messages)).sorted().joined(separator: "；")
             app["original_retained"] = paths.contains { $0.b("original_retained") }
             app["can_delete_original"] = (allActive || allRestored) && paths.contains { $0.b("original_retained") }
-            app["size_note"] = measured.s("note", "已记录的迁移校验数据量；后台可重新读取当前占用。")
             result.append(app)
+        }
         }
         if includeCatalog {
             for var app in appsByBundle.values {
@@ -179,7 +219,7 @@ final class NativeService {
         let disk = try system.volume(values.s("volume_uuid")), base = try relativeFolder(values.s("folder"))
         var profiles: [Object] = [], count: Int64 = 0, files: Int64 = 0, roundFolder = base, retained = false
         let targetFolders = sources.map { source in sources.count == 1 ? base : base + "/" + URL(fileURLWithPath: source).lastPathComponent + "-" + applicationKey(source).suffix(8) }
-        retained = targetFolders.contains { exists(disk.s("path") + "/" + $0 + "/Data.sparsebundle") }
+        retained = targetFolders.contains { exists(disk.s("path") + "/" + $0 + "/Data.asif") || exists(disk.s("path") + "/" + $0 + "/Data.sparsebundle") }
         if retained { roundFolder += "/迁移-" + String(stamp() / 1_000_000_000) + "-" + String(UUID().uuidString.prefix(6)) }
         for source in sources {
             let digest = applicationKey(source).suffix(8), key = sources.count == 1 ? id : id + "__" + digest
@@ -191,7 +231,7 @@ final class NativeService {
             var profile: Object = ["name": app.s("name"), "app_path": app.s("app_path"), "bundle_id": app.s("bundle_id"), "mount_point": source,
                 "volume_uuid": disk.s("uuid"), "volume_name": disk.s("name"), "folder": folder, "capacity_gib": capacity, "enabled": false, "auto_open": false, "parent_id": id]
             profile["key"] = key; profile["bytes"] = summary.n("bytes"); profile["files"] = summary.n("files")
-            guard !exists(disk.s("path") + "/" + folder + "/Data.sparsebundle") else { throw DBError("目标目录中已有副本，请修改目录后重新预览。") }
+            guard !exists(disk.s("path") + "/" + folder + "/Data.asif") && !exists(disk.s("path") + "/" + folder + "/Data.sparsebundle") else { throw DBError("目标目录中已有副本，请修改目录后重新预览。") }
             profiles.append(profile)
         }
         guard disk.n("free") >= count + 512 * 1024 * 1024 else { throw DBError("外置硬盘空间不足。") }
@@ -212,16 +252,19 @@ final class NativeService {
         store.records = records; store.apps = apps; store.state["archives"] = archives; try store.save()
     }
     func migrateGroup(_ plan: Object, task: NativeTask) throws -> Object {
-        let store = try NativeStore(root), id = plan.s("app_id")
-        for profile in plan.list("profiles") {
-            let disk = try system.volume(profile.s("volume_uuid"))
-            try system.checkDestinationDirectory(disk.s("path"), folder: profile.s("folder"))
+        let id = plan.s("app_id")
+        return try withMutation(appID: id) {
+            let store = try NativeStore(root)
+            for profile in plan.list("profiles") {
+                let disk = try system.volume(profile.s("volume_uuid"))
+                try system.checkDestinationDirectory(disk.s("path"), folder: profile.s("folder"))
+            }
+            try archiveRestoredGroup(store, id: id)
+            let engine = NativeEngine(store, system: system, task: task)
+            for var profile in plan.list("profiles") { let key = profile.s("key"); profile.removeValue(forKey: "key"); try engine.configure(key, profile: profile) }
+            task.retryAs("recover", values: ["app_id": id])
+            return try migrateExisting(store, id: id, task: task)
         }
-        try archiveRestoredGroup(store, id: id)
-        let engine = NativeEngine(store, system: system, task: task)
-        for var profile in plan.list("profiles") { let key = profile.s("key"); profile.removeValue(forKey: "key"); try engine.configure(key, profile: profile) }
-        task.retryAs("recover", values: ["app_id": id])
-        return try migrateExisting(store, id: id, task: task)
     }
     func migrateExisting(_ store: NativeStore, id: String, task: NativeTask) throws -> Object {
         let keys = groupKeys(store, id), engine = NativeEngine(store, system: system, task: task)
@@ -269,8 +312,7 @@ final class NativeService {
         switch action {
         case "catalog":
             if values.b("force") { _ = try applicationList(task, force: true) }
-            let result = try overview(task, includeCatalog: true)
-            _ = scheduleMeasurements(result.list("apps")); return result
+            return try overview(task, includeCatalog: true)
         case "overview": return try overview(task, includeCatalog: false)
         case "disks":
             try task.begin("读取外置磁盘")
@@ -336,8 +378,8 @@ final class NativeService {
             store.apps = apps; try store.save()
             if values.b("auto_open") {
                 let engine = NativeEngine(store, system: system, task: task)
-                if keys.allSatisfy({ (try? engine.isMounted($0)) == true }) {
-                    let token = bootID + ":" + (try keys.map { try system.diskInfo(store.apps.o($0).s("mount_point")).s("DeviceIdentifier") }.sorted()).joined(separator: ":")
+                if system.withProbeBatch({ keys.allSatisfy({ (try? engine.isMounted($0)) == true }) }) {
+                    let token = bootID + ":" + (try keys.map { try system.mountedDeviceIdentifier(store.apps.o($0).s("mount_point")) }.sorted()).joined(separator: ":")
                     var ledger = try readObject(runtime.appendingPathComponent("opened.json"), fallback: [:]); ledger[id] = token; try writeObject(ledger, to: runtime.appendingPathComponent("opened.json"))
                 }
             }
@@ -407,23 +449,36 @@ final class NativeService {
         let task = NativeTask(action, values: values, runtime: runtime, id: id)
         stateLock.locked { active[id] = task }
         let writes: Set<String> = ["migrate", "rollback", "recover", "confirm", "delete_original", "delete_archived_original", "delete_retained", "app_settings", "set_preferences", "unmount", "mount", "prepare_launch"]
-        let queue = writes.contains(action) ? writers : readers
+        let isWrite = writes.contains(action)
+        let queue = isWrite ? writers : readers
         queue.addOperation { [self] in
-            task.activate()
-            do {
-                let mutations: Set<String> = ["migrate", "rollback", "recover", "confirm", "delete_original", "delete_archived_original", "delete_retained", "app_settings", "set_preferences", "unmount"]
-                let lock = mutations.contains(action) ? try waitForLock(task, label: action) : nil
-                defer { withExtendedLifetime(lock) {} }
-                try task.check(); let result = try execute(action, values: values, task: task)
-                if ["mount", "prepare_launch"].contains(action), let result = result as? Object {
-                    task.merge(["results": result])
-                    let failed = result.values.compactMap { $0 as? Object }.filter { !$0.b("ok") }
-                    if !failed.isEmpty { throw DBError(failed.map { $0.s("message") }.joined(separator: "；")) }
-                }
-                task.finish(result)
-            } catch { task.fail(error) }
-            notifyTask(task.snapshot())
-            _ = stateLock.locked { active.removeValue(forKey: id) }
+            autoreleasepool {
+                task.activate()
+                do {
+                    let mutations: Set<String> = ["migrate", "rollback", "recover", "confirm", "delete_original", "delete_archived_original", "delete_retained", "app_settings", "set_preferences", "unmount"]
+                    let work: () throws -> Any = {
+                        let lock = mutations.contains(action) ? try self.waitForLock(task, label: action) : nil
+                        defer { withExtendedLifetime(lock) {} }
+                        try task.check()
+                        return try self.execute(action, values: values, task: task)
+                    }
+                    let result: Any
+                    if isWrite {
+                        let appID = values.s("app_id").isEmpty ? nil : values.s("app_id")
+                        result = try withMutation(appID: appID, work)
+                    } else {
+                        result = try work()
+                    }
+                    if ["mount", "prepare_launch"].contains(action), let result = result as? Object {
+                        task.merge(["results": result])
+                        let failed = result.values.compactMap { $0 as? Object }.filter { !$0.b("ok") }
+                        if !failed.isEmpty { throw DBError(failed.map { $0.s("message") }.joined(separator: "；")) }
+                    }
+                    task.finish(result)
+                } catch { task.fail(error) }
+                notifyTask(task.snapshot())
+                _ = stateLock.locked { active.removeValue(forKey: id) }
+            }
         }
         return id
     }
@@ -460,39 +515,104 @@ final class NativeService {
             } catch { continue }
         }
     }
+    func checkReconnectedVolumes() {
+        autoreleasepool {
+            guard let store = try? NativeStore(root), store.config.b("automatic_mount", true) else {
+                stateLock.locked { knownTargetConnections = [] }
+                return
+            }
+            let targetUUIDs = Set(store.apps.keys.filter {
+                store.apps.o($0).b("enabled") && store.records.o($0).s("phase") == "active" && store.records.o($0).b("user_confirmed")
+            }.map { store.apps.o($0).s("volume_uuid").lowercased() })
+            guard !targetUUIDs.isEmpty else {
+                stateLock.locked { knownTargetConnections = [] }
+                return
+            }
+            var connectedVolumes: [Object] = []
+            system.withProbeBatch {
+                for name in (try? nativeFM.contentsOfDirectory(atPath: "/Volumes")) ?? [] {
+                    let path = "/Volumes/" + name
+                    guard !isLink(path), mounted(path) else { continue }
+                    if let flags = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsReadOnlyKey]),
+                       flags.volumeIsInternal == true || flags.volumeIsReadOnly == true { continue }
+                    let uuid = (volumeUUID(path) ?? (try? system.diskInfo(path).s("VolumeUUID")) ?? "").lowercased()
+                    guard !uuid.isEmpty, targetUUIDs.contains(uuid) else { continue }
+                    if let info = try? system.volume(uuid) { connectedVolumes.append(info) }
+                }
+            }
+            let connections = automaticConnectionTokens(store, volumes: connectedVolumes)
+            let reconnected: Set<String> = stateLock.locked {
+                defer { knownTargetConnections = connections }
+                guard let previous = knownTargetConnections else { return [] }
+                return connections.subtracting(previous)
+            }
+            if !reconnected.isEmpty {
+                let ids = Set(store.apps.keys.filter { key in
+                    reconnected.contains { $0.hasPrefix(store.apps.o(key).s("volume_uuid").lowercased() + ":") }
+                }.map { groupID($0, app: store.apps.o($0)) })
+                stateLock.locked { suspended.subtract(ids) }
+                scheduleAutomatic(appIDs: ids)
+            }
+        }
+    }
     func serve() throws {
         let lock = try NativeLock(runtime.appendingPathComponent("agent.lock"), label: "盘桥原生后台")
         defer { withExtendedLifetime(lock) {} }
-        for url in (try? nativeFM.contentsOfDirectory(at: runtime.appendingPathComponent("tasks"), includingPropertiesForKeys: nil)) ?? [] where url.pathExtension == "json" {
-            if var row = try? readObject(url), ["queued", "running", "waiting"].contains(row.s("phase")) {
-                row["phase"] = "interrupted"; row["message"] = "上次任务中断，可核对后继续。"; try writeObject(row, to: url)
+        autoreleasepool {
+            for url in (try? nativeFM.contentsOfDirectory(at: runtime.appendingPathComponent("tasks"), includingPropertiesForKeys: nil)) ?? [] where url.pathExtension == "json" {
+                if var row = try? readObject(url), ["queued", "running", "waiting"].contains(row.s("phase")) {
+                    row["phase"] = "interrupted"; row["message"] = "上次任务中断，可核对后继续。"; try? writeObject(row, to: url)
+                }
             }
         }
+        let diskQueue = DispatchQueue(label: "DiskBridge.DiskEvents", qos: .utility)
+        var pendingDiskWork: DispatchWorkItem?
+        let triggerDiskCheck: () -> Void = { [weak self] in
+            pendingDiskWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.checkReconnectedVolumes() }
+            pendingDiskWork = work
+            diskQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
+        }
+        diskQueue.async { [weak self] in self?.checkReconnectedVolumes() }
+        let daSession = DASessionCreate(kCFAllocatorDefault)
+        let contextBox = Unmanaged.passRetained(DiskEventBridge(handler: triggerDiskCheck))
+        if let daSession {
+            let context = contextBox.toOpaque()
+            DARegisterDiskAppearedCallback(daSession, nil, { _, ctx in
+                guard let ctx else { return }
+                Unmanaged<DiskEventBridge>.fromOpaque(ctx).takeUnretainedValue().handler()
+            }, context)
+            DARegisterDiskDisappearedCallback(daSession, nil, { _, ctx in
+                guard let ctx else { return }
+                Unmanaged<DiskEventBridge>.fromOpaque(ctx).takeUnretainedValue().handler()
+            }, context)
+            DARegisterDiskDescriptionChangedCallback(daSession, nil, nil, { _, _, ctx in
+                guard let ctx else { return }
+                Unmanaged<DiskEventBridge>.fromOpaque(ctx).takeUnretainedValue().handler()
+            }, context)
+            DASessionSetDispatchQueue(daSession, diskQueue)
+        }
+        defer {
+            if let daSession { DASessionSetDispatchQueue(daSession, nil) }
+            diskQueue.sync { pendingDiskWork?.cancel(); pendingDiskWork = nil }
+            contextBox.release()
+        }
         scheduleAutomatic()
-        var heartbeat = Date.distantPast, volumeCheck = Date.distantPast, prior: Set<String>?, targetConnections: Set<String>?
+        var heartbeat = Date.distantPast
         while true {
-            receive()
-            if Date().timeIntervalSince(heartbeat) >= 5 {
-                try writeObject(["pid": getpid(), "updated_ns": stamp(), "root": root.path, "native": true], to: runtime.appendingPathComponent("service.json")); heartbeat = Date()
-            }
-            if Date().timeIntervalSince(volumeCheck) >= 2 {
-                let current = Set(((try? nativeFM.contentsOfDirectory(atPath: "/Volumes")) ?? []).compactMap { name -> String? in
-                    guard let value = try? fileStat("/Volumes/" + name), !isLink("/Volumes/" + name) else { return nil }; return name + ":" + String(value.st_dev)
-                })
-                if prior != current, let store = try? NativeStore(root), let disks = try? system.volumes() {
-                    let connections = automaticConnectionTokens(store, volumes: disks)
-                    if let previous = targetConnections, !connections.subtracting(previous).isEmpty {
-                        let reconnected = connections.subtracting(previous)
-                        let ids = Set(store.apps.keys.filter { key in
-                            reconnected.contains { $0.hasPrefix(store.apps.o(key).s("volume_uuid").lowercased() + ":") }
-                        }.map { groupID($0, app: store.apps.o($0)) })
-                        stateLock.locked { suspended.subtract(ids) }; scheduleAutomatic(appIDs: ids)
-                    }
-                    targetConnections = connections
+            try autoreleasepool {
+                receive()
+                if Date().timeIntervalSince(heartbeat) >= 5 {
+                    try writeObject(["pid": getpid(), "updated_ns": stamp(), "root": root.path, "native": true], to: runtime.appendingPathComponent("service.json"))
+                    heartbeat = Date()
                 }
-                prior = current; volumeCheck = Date()
             }
             Thread.sleep(forTimeInterval: 0.25)
         }
     }
+}
+
+private final class DiskEventBridge {
+    let handler: () -> Void
+    init(handler: @escaping () -> Void) { self.handler = handler }
 }

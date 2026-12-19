@@ -7,7 +7,7 @@ typealias Object = [String: Any]
 let nativeFM = FileManager.default
 let volumeMarker = ".appdatamount-volume.json"
 let deletionConfirmation = "确认删除"
-let ignoredVolumeItems: Set<String> = [volumeMarker, ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems"]
+let ignoredVolumeItems: Set<String> = [volumeMarker, ".metadata_never_index", ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems"]
 
 extension Dictionary where Key == String, Value == Any {
     func s(_ key: String, _ fallback: String = "") -> String { self[key] as? String ?? fallback }
@@ -29,11 +29,40 @@ func fileStat(_ path: String) throws -> stat {
     return value
 }
 func isDirectory(_ path: String) -> Bool { (try? fileStat(path)).map { $0.st_mode & UInt16(S_IFMT) == UInt16(S_IFDIR) } ?? false }
+func isRegularFile(_ path: String) -> Bool { (try? fileStat(path)).map { $0.st_mode & UInt16(S_IFMT) == UInt16(S_IFREG) } ?? false }
 func isLink(_ path: String) -> Bool { (try? fileStat(path)).map { $0.st_mode & UInt16(S_IFMT) == UInt16(S_IFLNK) } ?? false }
+func isDiskImagePath(_ path: String) -> Bool {
+    guard !isLink(path) else { return false }
+    return path.lowercased().hasSuffix(".asif") ? isRegularFile(path) : isDirectory(path)
+}
 func mounted(_ path: String) -> Bool {
     var a = stat(), b = stat()
     guard stat(path, &a) == 0, stat(URL(fileURLWithPath: path).deletingLastPathComponent().path, &b) == 0 else { return false }
     return a.st_dev != b.st_dev || (a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+}
+func fileModificationStamp(_ path: String) -> String? {
+    guard let value = try? fileStat(path) else { return nil }
+    return "\(value.st_dev):\(value.st_ino):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec)"
+}
+func volumeUUID(_ path: String) -> String? {
+    let url = URL(fileURLWithPath: path)
+    guard let uuid = try? url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString, !uuid.isEmpty else { return nil }
+    return uuid
+}
+func volumeUsedBytes(_ path: String) -> Int64? {
+    let url = URL(fileURLWithPath: path)
+    guard let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+          let total = values.volumeTotalCapacity, let available = values.volumeAvailableCapacity, total >= available else { return nil }
+    return Int64(total - available)
+}
+func mountSourceDevice(_ path: String) -> String? {
+    var info = statfs()
+    guard statfs(path, &info) == 0 else { return nil }
+    let raw = withUnsafePointer(to: info.f_mntfromname) {
+        $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.f_mntfromname)) { String(cString: $0) }
+    }
+    guard !raw.isEmpty else { return nil }
+    return raw.hasPrefix("/dev/") ? String(raw.dropFirst(5)) : raw
 }
 func freeBytes(_ path: String) -> Int64 {
     ((try? nativeFM.attributesOfFileSystem(forPath: path)[.systemFreeSize]) as? NSNumber)?.int64Value ?? 0
@@ -185,26 +214,145 @@ final class NativeTask {
     }
 }
 
+private final class ProbeBatchState {
+    var depth = 0
+    var generation: Int64 = 0
+    var images: [String: String]?
+    var volumes: [String: Object] = [:]
+}
+
+private struct ImageCapabilities {
+    let modernImages: Bool
+    let supportsMountOptions: Bool
+    let supportsASIF: Bool
+}
+
 struct CommandResult { let data: Data; let error: String; let code: Int32 }
 class NativeSystem {
-    private lazy var modernImages: Bool = {
-        guard let result = try? command("/usr/sbin/diskutil", ["image", "attach", "--help"], timeout: 10) else { return false }
-        return result.code == 0 && String(decoding: result.data, as: UTF8.self).contains("--mountPoint")
-    }()
+    private let probeGenLock = NSLock()
+    private var probeGeneration: Int64 = 0
+    private let probeThreadKey = "DiskBridge.ProbeBatch." + UUID().uuidString
+    private let entitlementsLock = NSLock()
+    private var entitlementsCache: [String: [String]] = [:]
+    private let capabilityLock = NSLock()
+    private var cachedCapabilities: ImageCapabilities?
+
+    private func imageCapabilities() -> ImageCapabilities {
+        if let cached = capabilityLock.locked({ cachedCapabilities }) { return cached }
+        let attachHelp: String
+        if let result = try? command("/usr/sbin/diskutil", ["image", "attach", "--help"], timeout: 10), result.code == 0 {
+            attachHelp = String(decoding: result.data, as: UTF8.self)
+        } else {
+            attachHelp = ""
+        }
+        let modern = attachHelp.contains("--mountPoint")
+        let mountOptions = attachHelp.contains("--mountOptions")
+        let asif: Bool
+        if modern,
+           let result = try? command("/usr/sbin/diskutil", ["image", "create", "blank", "--help"], timeout: 10),
+           result.code == 0 {
+            asif = String(decoding: result.data, as: UTF8.self).contains("ASIF")
+        } else {
+            asif = false
+        }
+        let value = ImageCapabilities(modernImages: modern, supportsMountOptions: mountOptions, supportsASIF: asif)
+        return capabilityLock.locked {
+            if let existing = cachedCapabilities { return existing }
+            cachedCapabilities = value
+            return value
+        }
+    }
+    private var modernImages: Bool { imageCapabilities().modernImages }
+    private var supportsMountOptions: Bool { imageCapabilities().supportsMountOptions }
+    var supportsASIF: Bool { imageCapabilities().supportsASIF }
+    var preferredImageFilename: String { supportsASIF ? "Data.asif" : "Data.sparsebundle" }
+
+    private func currentProbeState() -> ProbeBatchState? {
+        guard let state = Thread.current.threadDictionary[probeThreadKey] as? ProbeBatchState, state.depth > 0 else { return nil }
+        let generation = probeGenLock.locked { probeGeneration }
+        if state.generation != generation {
+            state.generation = generation
+            state.images = nil
+            state.volumes.removeAll()
+        }
+        return state
+    }
+    func withProbeBatch<T>(_ work: () throws -> T) rethrows -> T {
+        let dictionary = Thread.current.threadDictionary
+        let state: ProbeBatchState
+        if let existing = dictionary[probeThreadKey] as? ProbeBatchState {
+            state = existing
+        } else {
+            state = ProbeBatchState()
+            state.generation = probeGenLock.locked { probeGeneration }
+            dictionary[probeThreadKey] = state
+        }
+        state.depth += 1
+        defer {
+            state.depth -= 1
+            if state.depth == 0 { dictionary.removeObject(forKey: probeThreadKey) }
+        }
+        return try work()
+    }
+    func invalidateProbeCache() {
+        let generation = probeGenLock.locked { () -> Int64 in
+            probeGeneration += 1
+            return probeGeneration
+        }
+        if let state = Thread.current.threadDictionary[probeThreadKey] as? ProbeBatchState {
+            state.generation = generation
+            state.images = nil
+            state.volumes.removeAll()
+        }
+    }
+    func applicationGroups(for appPath: String, signature: String = "") -> [String] {
+        guard !appPath.isEmpty else { return [] }
+        let cacheKey = signature.isEmpty ? (applicationFingerprint(appPath) ?? appPath) : appPath + ":" + signature
+        if let cached = entitlementsLock.locked({ entitlementsCache[cacheKey] }) { return cached }
+        var groups: [String] = []
+        if let result = try? command("/usr/bin/codesign", ["-d", "--entitlements", ":-", appPath], timeout: 10),
+           let entitlements = (try? PropertyListSerialization.propertyList(from: result.data, format: nil)) as? Object {
+            groups = (entitlements["com.apple.security.application-groups"] as? [String] ?? []).filter { !$0.contains("/") && $0 != ".." }
+        }
+        entitlementsLock.locked {
+            if entitlementsCache.count > 512 { entitlementsCache.removeAll() }
+            entitlementsCache[cacheKey] = groups
+        }
+        return groups
+    }
     func command(_ executable: String, _ args: [String], timeout: Double = 120, task: NativeTask? = nil,
                  stderrLine: ((String) -> Void)? = nil) throws -> CommandResult {
         let process = Process(), output = Pipe(), errors = Pipe()
+        var readersStarted = false
+        defer {
+            if !readersStarted {
+                try? output.fileHandleForReading.close()
+                try? output.fileHandleForWriting.close()
+                try? errors.fileHandleForReading.close()
+                try? errors.fileHandleForWriting.close()
+            }
+        }
         process.executableURL = URL(fileURLWithPath: executable); process.arguments = args
         process.environment = ProcessInfo.processInfo.environment.merging(["LC_ALL": "C"]) { _, b in b }
         process.standardOutput = output; process.standardError = errors
         let ioLock = NSLock(), done = DispatchGroup()
         var stdout = Data(), stderr = Data()
         try process.run()
-        done.enter(); DispatchQueue.global().async { let data = output.fileHandleForReading.readDataToEndOfFile(); ioLock.locked { stdout = data }; done.leave() }
+        try? output.fileHandleForWriting.close()
+        try? errors.fileHandleForWriting.close()
+        readersStarted = true
         done.enter(); DispatchQueue.global().async {
+            defer { try? output.fileHandleForReading.close(); done.leave() }
+            autoreleasepool {
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                ioLock.locked { stdout = data }
+            }
+        }
+        done.enter(); DispatchQueue.global().async {
+            defer { try? errors.fileHandleForReading.close(); done.leave() }
             var pending = Data()
             while true {
-                let block = errors.fileHandleForReading.availableData
+                let block: Data = autoreleasepool { errors.fileHandleForReading.availableData }
                 if block.isEmpty { break }
                 ioLock.locked { if stderr.count < 65_536 { stderr.append(block.prefix(65_536 - stderr.count)) } }
                 if let stderrLine {
@@ -214,7 +362,6 @@ class NativeSystem {
                     }
                 }
             }
-            done.leave()
         }
         let start = Date()
         var interruption: Error?
@@ -291,34 +438,62 @@ class NativeSystem {
         }
     }
     func volume(_ uuid: String) throws -> Object {
+        let key = uuid.lowercased()
+        if let state = currentProbeState(), let cached = state.volumes[key] { return cached }
         let info: Object
         do { info = try diskInfo(uuid) } catch let error as DBError where error.reason == "authorization" { throw error }
         catch { throw DBError("等待连接目标外置硬盘；不会用同名硬盘替代。", "disk_not_ready") }
-        guard info.s("VolumeUUID").lowercased() == uuid.lowercased() else { throw DBError("目标硬盘 UUID 不匹配。") }
+        guard info.s("VolumeUUID").lowercased() == key else { throw DBError("目标硬盘 UUID 不匹配。") }
         try validateDestinationRole(info)
         let path = info.s("MountPoint")
         guard !path.isEmpty, mounted(path) else { throw DBError("目标外置硬盘尚未挂载。", "disk_not_ready") }
         guard !info.b("Internal", true), info.s("BusProtocol") != "Disk Image", info.b("WritableVolume", info.b("Writable")),
               try fileStat(path).st_dev != fileStat("/System/Volumes/Data").st_dev else { throw DBError("目标必须是可写的外置物理盘。") }
         let capacity = ((try? nativeFM.attributesOfFileSystem(forPath: path)[.systemSize]) as? NSNumber)?.int64Value ?? 0
-        return ["uuid": uuid, "name": info.s("VolumeName", URL(fileURLWithPath: path).lastPathComponent), "path": path, "device": info.s("DeviceIdentifier"), "free": freeBytes(path), "capacity": capacity, "filesystem": info.s("FilesystemType", "APFS")]
+        let value: Object = ["uuid": uuid, "name": info.s("VolumeName", URL(fileURLWithPath: path).lastPathComponent), "path": path, "device": info.s("DeviceIdentifier"), "free": freeBytes(path), "capacity": capacity, "filesystem": info.s("FilesystemType", "APFS")]
+        if let state = currentProbeState() { state.volumes[key] = value }
+        return value
     }
     func volumes(onVolume: ((Object) -> Void)? = nil) throws -> [Object] {
         var result: [Object] = []
         for name in try nativeFM.contentsOfDirectory(atPath: "/Volumes").sorted() {
             let path = "/Volumes/" + name
-            guard !isLink(path), mounted(path), let info = try? diskInfo(path), !info.s("VolumeUUID").isEmpty,
-                  let value = try? volume(info.s("VolumeUUID")) else { continue }
+            guard !isLink(path), mounted(path) else { continue }
+            if let flags = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsReadOnlyKey]),
+               flags.volumeIsInternal == true || flags.volumeIsReadOnly == true { continue }
+            let uuid = volumeUUID(path) ?? (try? diskInfo(path).s("VolumeUUID")) ?? ""
+            guard !uuid.isEmpty, let value = try? volume(uuid) else { continue }
             result.append(value); onVolume?(value)
         }
         return result
     }
+    func mountedVolumeUUID(_ path: String) throws -> String {
+        if mounted(path), let uuid = volumeUUID(path) { return uuid }
+        return try diskInfo(path).s("VolumeUUID")
+    }
+    func mountedDeviceIdentifier(_ path: String) throws -> String {
+        if mounted(path), let device = mountSourceDevice(path), !device.isEmpty { return device }
+        return try diskInfo(path).s("DeviceIdentifier")
+    }
+    func mountedVolumeBytes(_ paths: [String]) -> Int64? {
+        var total: Int64 = 0
+        for path in paths {
+            guard mounted(path), let used = volumeUsedBytes(path), used >= 0 else { return nil }
+            total += used
+        }
+        return total
+    }
     func dataBytes(_ paths: [String], task: NativeTask) throws -> Int64 {
         var amount: Int64 = 0
+        let throttle = exists("/usr/sbin/taskpolicy")
         for path in paths {
             try task.check()
             let data: Data
-            do { data = try run("/usr/bin/du", ["-skx", path], timeout: 120, task: task) }
+            do {
+                data = throttle
+                    ? try run("/usr/sbin/taskpolicy", ["-d", "throttle", "/usr/bin/du", "-skx", path], timeout: 120, task: task)
+                    : try run("/usr/bin/du", ["-skx", path], timeout: 120, task: task)
+            }
             catch let error as DBError where error.reason == "authorization" {
                 throw DBError("部分数据目录受系统或文件权限保护，暂时无法读取完整大小；可在权限或应用状态变化后重试。", "measurement_unavailable")
             }
@@ -336,23 +511,69 @@ class NativeSystem {
         return String(decoding: output, as: UTF8.self).split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix(app.s("app_path") + "/Contents/") }
     }
     func requireStopped(_ app: Object) throws { if running(app) { throw DBError("请用 ⌘Q 完全退出 \(app.s("name")) 及其他账号窗口。", "app_running") } }
-    func imageAt(_ target: String) throws -> String? {
+    func attachedImageMap() throws -> [String: String] {
+        if let state = currentProbeState(), let cached = state.images { return cached }
         let info = try plist("/usr/bin/hdiutil", ["info", "-plist"])
-        return info.list("images").first { $0.list("system-entities").contains { $0.s("mount-point") == target } }?.s("image-path")
+        var map: [String: String] = [:]
+        for image in info.list("images") {
+            let path = image.s("image-path")
+            guard !path.isEmpty else { continue }
+            for entity in image.list("system-entities") {
+                let mountPoint = entity.s("mount-point")
+                if !mountPoint.isEmpty {
+                    let resolvedImage = normalized(path)
+                    map[normalized(mountPoint)] = resolvedImage
+                    map[URL(fileURLWithPath: mountPoint).resolvingSymlinksInPath().path] = resolvedImage
+                }
+            }
+        }
+        if let state = currentProbeState() { state.images = map }
+        return map
+    }
+    func imageAt(_ target: String) throws -> String? {
+        let map = try attachedImageMap()
+        return map[normalized(target)] ?? map[URL(fileURLWithPath: target).resolvingSymlinksInPath().path]
     }
     func attach(_ image: String, _ target: String, task: NativeTask, readOnly: Bool = false) throws {
-        let args = modernImages
-            ? ["image", "attach", "--plist", "--mountPoint", target, "--nobrowse"] + (readOnly ? ["--readOnly"] : []) + [image]
-            : ["attach", image, "-mountpoint", target, "-nobrowse", "-noautoopen", "-plist"] + (readOnly ? ["-readonly"] : [])
+        invalidateProbeCache()
+        let args: [String]
+        if modernImages {
+            var values = ["image", "attach", "--plist", "--mountPoint", target, "--nobrowse"]
+            if !readOnly && supportsMountOptions { values += ["--mountOptions", "noatime"] }
+            if readOnly { values.append("--readOnly") }
+            values.append(image)
+            args = values
+        } else {
+            args = ["attach", image, "-mountpoint", target, "-nobrowse", "-noautoopen", "-plist"] + (readOnly ? ["-readonly"] : [])
+        }
         let data = try run(modernImages ? "/usr/sbin/diskutil" : "/usr/bin/hdiutil", args, task: task)
         let value = (try PropertyListSerialization.propertyList(from: data, format: nil) as? Object) ?? [:]
-        guard value.list("system-entities").contains(where: { $0.s("mount-point") == target }) else { throw DBError("系统返回的挂载路径不符。") }
+        let expectedMount = URL(fileURLWithPath: target).resolvingSymlinksInPath().path
+        guard value.list("system-entities").contains(where: {
+            let point = $0.s("mount-point")
+            guard !point.isEmpty else { return false }
+            return point == target || URL(fileURLWithPath: point).resolvingSymlinksInPath().path == expectedMount
+        }) else { throw DBError("系统返回的挂载路径不符。") }
+        invalidateProbeCache()
     }
-    func detach(_ path: String) throws { _ = try run("/usr/bin/hdiutil", ["detach", path]) }
+    func detach(_ path: String) throws {
+        invalidateProbeCache()
+        if modernImages {
+            _ = try run("/usr/sbin/diskutil", ["eject", path])
+        } else {
+            _ = try run("/usr/bin/hdiutil", ["detach", path])
+        }
+        invalidateProbeCache()
+    }
     func createImage(_ path: String, capacity: Int64, label: String, task: NativeTask) throws {
         guard !exists(path) else { throw DBError("目标镜像已经存在，未覆盖。") }
         try privateDirectory(URL(fileURLWithPath: path).deletingLastPathComponent())
-        _ = try run("/usr/bin/hdiutil", ["create", "-size", "\(capacity)g", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-volname", label, "-nospotlight", path], timeout: 180, task: task)
+        if path.lowercased().hasSuffix(".asif") && supportsASIF {
+            let bytes = capacity * 1_073_741_824
+            _ = try run("/usr/sbin/diskutil", ["image", "create", "blank", "--format", "ASIF", "--size", "\(bytes)", "--fs", "APFS", "--volname", label, path], timeout: 180, task: task)
+        } else {
+            _ = try run("/usr/bin/hdiutil", ["create", "-size", "\(capacity)g", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-volname", label, "-nospotlight", "-imagekey", "sparse-band-size=131072", path], timeout: 180, task: task)
+        }
     }
     func openApplication(_ path: String) throws { _ = try run("/usr/bin/open", ["-a", path], timeout: 15) }
     func checkAuthorization(_ store: NativeStore) throws {

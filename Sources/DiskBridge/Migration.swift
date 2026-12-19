@@ -85,13 +85,42 @@ final class NativeEngine {
         value["updated_at"] = ISO8601DateFormatter().string(from: Date()); try store.updateRecord(key, value); return value
     }
     func manifest(_ record: Object, _ name: String) -> URL { store.root.appendingPathComponent("records/\(record.s("id"))/\(name)") }
-    func imageFor(_ app: Object) throws -> String {
+    func imageCandidatesFor(_ app: Object) throws -> (directory: String, asif: String, sparsebundle: String) {
         let disk = try system.volume(app.s("volume_uuid"))
-        let root = disk.s("path"), path = try root + "/" + relativeFolder(app.s("folder")) + "/Data.sparsebundle"
-        guard URL(fileURLWithPath: path).resolvingSymlinksInPath().path == path, path.hasPrefix(root + "/") else { throw DBError("外置镜像路径含软链接或越界。") }
-        return path
+        let root = disk.s("path"), directory = try root + "/" + relativeFolder(app.s("folder"))
+        let asif = directory + "/Data.asif", sparsebundle = directory + "/Data.sparsebundle"
+        for candidate in [asif, sparsebundle] {
+            guard URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path == candidate, candidate.hasPrefix(root + "/") else {
+                throw DBError("外置镜像路径含软链接或越界。")
+            }
+        }
+        return (directory, asif, sparsebundle)
     }
-    func image(_ key: String) throws -> String { try imageFor(app(key)) }
+    func imageFor(_ app: Object, record: Object? = nil, creating: Bool = false) throws -> String {
+        let paths = try imageCandidatesFor(app)
+        let hasASIF = exists(paths.asif), hasBundle = exists(paths.sparsebundle)
+        if creating {
+            guard !hasASIF && !hasBundle else { throw DBError("目标已有镜像，未覆盖。请重新选择目录。") }
+            return paths.directory + "/" + system.preferredImageFilename
+        }
+        let recorded = record?.s("image_name") ?? ""
+        if hasASIF && hasBundle {
+            if recorded == "Data.asif" { return paths.asif }
+            if recorded == "Data.sparsebundle" { return paths.sparsebundle }
+            throw DBError("外置目录同时存在 Data.asif 与 Data.sparsebundle，请先移除或重命名旧镜像副本后再操作。")
+        }
+        if hasASIF { return paths.asif }
+        if hasBundle { return paths.sparsebundle }
+        if !recorded.isEmpty { return paths.directory + "/" + recorded }
+        return paths.sparsebundle
+    }
+    func image(_ key: String, creating: Bool = false) throws -> String {
+        try imageFor(app(key), record: store.records.o(key), creating: creating)
+    }
+    func ensureNoSpotlightMarker(at volumeRoot: String) {
+        let marker = volumeRoot + "/.metadata_never_index"
+        if !exists(marker) { try? Data().write(to: URL(fileURLWithPath: marker)) }
+    }
     func owned(_ record: Object, at path: String) throws {
         let marker = try readObject(URL(fileURLWithPath: path).appendingPathComponent(volumeMarker))
         guard marker.s("id") == record.s("id") else { throw DBError("挂载卷的身份标识不匹配，未继续操作。") }
@@ -102,7 +131,7 @@ final class NativeEngine {
         try owned(record, at: source)
         guard let actual = try system.imageAt(source), normalized(actual) == (try image(key)) else { throw DBError("原路径挂载的是其他镜像，未覆盖或卸载。") }
         if !record.s("image_volume_uuid").isEmpty {
-            guard try system.diskInfo(source).s("VolumeUUID") == record.s("image_volume_uuid") else { throw DBError("镜像宗卷 UUID 与迁移记录不一致。") }
+            guard try system.mountedVolumeUUID(source).lowercased() == record.s("image_volume_uuid").lowercased() else { throw DBError("镜像宗卷 UUID 与迁移记录不一致。") }
         }
         return true
     }
@@ -157,7 +186,8 @@ final class NativeEngine {
         let capacityBytes = Double(app.n("capacity_gib")) * 1_073_741_824.0
         let requiredBytes = Double(size.n("bytes")) * 1.2 + 268_435_456.0
         guard capacityBytes >= requiredBytes else { throw DBError("镜像逻辑容量不足。") }
-        let image = try image(key)
+        let image = try self.image(key, creating: old.isEmpty)
+        let imageName = URL(fileURLWithPath: image).lastPathComponent
         try system.checkDestinationDirectory(disk.s("path"), folder: app.s("folder"))
         if old.isEmpty {
             guard !exists(image) else { throw DBError("目标已有镜像，未覆盖。请重新选择目录。") }
@@ -165,7 +195,7 @@ final class NativeEngine {
             var binding: Object = [:]; for field in ["mount_point", "volume_uuid", "folder", "app_path", "bundle_id"] { binding[field] = app[field] }
             var records = store.records
             records[key] = ["id": id, "phase": "preparing", "source": source, "original": source + ".AppDataMount-original-" + String(id.prefix(12)),
-                            "mode": Int(try fileStat(source).st_mode & 0o7777), "binding": binding, "created_at": ISO8601DateFormatter().string(from: Date())]
+                            "mode": Int(try fileStat(source).st_mode & 0o7777), "image_name": imageName, "binding": binding, "created_at": ISO8601DateFormatter().string(from: Date())]
             store.records = records; try store.save()
         }
         var record = try record(key)
@@ -175,7 +205,7 @@ final class NativeEngine {
         if !exists(image) {
             try task.begin("创建外置稀疏镜像")
             try system.createImage(image, capacity: app.n("capacity_gib"), label: "DiskBridge-" + String(record.s("id").prefix(12)), task: task)
-            try checkpoint(key, "image_created")
+            try checkpoint(key, "image_created", ["image_name": imageName])
         }
         try privateDirectory(URL(fileURLWithPath: temporary))
         if mounted(temporary) {
@@ -189,6 +219,7 @@ final class NativeEngine {
                 guard items.isEmpty else { throw DBError("镜像有未识别的数据，未覆盖。") }
                 try writeObject(["id": record.s("id"), "version": 1], to: URL(fileURLWithPath: temporary + "/" + volumeMarker))
             }
+            ensureNoSpotlightMarker(at: temporary)
             // A failed copy is restarted only inside this owned staging image.
             for item in try nativeFM.contentsOfDirectory(atPath: temporary) where !ignoredVolumeItems.contains(item) {
                 try nativeFM.removeItem(atPath: temporary + "/" + item)
@@ -258,9 +289,13 @@ final class NativeEngine {
         try task.begin("核对挂载点保护")
         guard guardMatches(source, inode: record.n("guard_inode")) else { throw DBError("原路径不是匹配的空保护目录，不能掩盖本地数据。") }
         try task.begin("定位外置硬盘与镜像"); let path = try image(key)
-        guard isDirectory(path) else { throw DBError("外置镜像不存在；挂载点继续保持保护。") }
+        guard isDiskImagePath(path) else { throw DBError("外置镜像不存在；挂载点继续保持保护。") }
         try task.begin("系统正在挂载镜像"); try system.attach(path, source, task: task)
-        do { try task.begin("校验镜像身份与 UUID"); guard try isMounted(key) else { throw DBError("挂载结果未通过校验。") } }
+        do {
+            try task.begin("校验镜像身份与 UUID")
+            guard try isMounted(key) else { throw DBError("挂载结果未通过校验。") }
+            ensureNoSpotlightMarker(at: source)
+        }
         catch { if !system.running(app) { try? system.detach(source) }; throw error }
         return "挂载成功"
     }

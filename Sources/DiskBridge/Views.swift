@@ -2,11 +2,22 @@ import SwiftUI
 import AppKit
 import UserNotifications
 
+private enum AppIconCache {
+    static var icons: [String: NSImage] = [:]
+    static func icon(for path: String) -> NSImage {
+        if let cached = icons[path] { return cached }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        if icons.count > 256 { icons.removeAll() }
+        icons[path] = image
+        return image
+    }
+}
+
 struct AppIdentityView: View {
     let app: BridgeApp
     var body: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.value.s("app_path"))).resizable().frame(width: 30, height: 30)
+            Image(nsImage: AppIconCache.icon(for: app.value.s("app_path"))).resizable().frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(app.name).lineLimit(1)
                 Text(app.value.b("installed", true) ? app.value.s("version", app.value.s("bundle_id")) : "应用未安装").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -20,8 +31,9 @@ struct MigrationStatusView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(app.stateName).font(.callout)
             if app.relocated {
-                Label(app.value.b("status_cached") ? "核对中" : app.mounted ? "挂载就绪" : "等待挂载", systemImage: app.mounted ? "checkmark.circle" : "clock")
-                    .font(.caption).foregroundStyle(app.mounted || app.value.b("status_cached") ? Color.secondary : Color.orange)
+                let busy = app.value.s("availability") == "busy"
+                Label(app.value.b("status_cached") ? "核对中" : busy ? "处理中" : app.mounted ? "挂载就绪" : "等待挂载", systemImage: app.mounted ? "checkmark.circle" : "clock")
+                    .font(.caption).foregroundStyle(app.mounted || app.value.b("status_cached") || busy ? Color.secondary : Color.orange)
                     .help(app.value.s("availability_note"))
             }
         }
@@ -84,7 +96,6 @@ struct BridgeView: View {
         .confirmationDialog("安全卸载应用数据？", isPresented: Binding(get: { unmounting != nil }, set: { if !$0 { unmounting = nil } })) {
             if let app = unmounting { Button("卸载 \(app.name) 数据卷") { model.perform("unmount", app: app, values: ["confirmed": true]); unmounting = nil } }
         } message: { Text("请先完全退出应用。盘桥会保留挂载点保护，等待你重新挂载后再使用应用。") }
-        .onAppear { model.refresh() }
     }
     var applicationManager: some View {
         VStack(spacing: 12) {
@@ -280,7 +291,7 @@ struct BridgeView: View {
                 Spacer()
                 Button("清理已结束任务…", systemImage: "trash") { showTaskCleanup = true }
                     .disabled(model.clearingTasks || !model.tasks.contains { !$0.active })
-                Button("挂载全部") { model.send("mount", visible: true) { _ in model.refresh() } }
+                Button("挂载全部") { model.send("mount", visible: true) { _ in model.refreshStatus() } }
             }.padding(.horizontal, 18)
             HSplitView {
                 List(selection: $model.selectedTask) {
@@ -397,7 +408,10 @@ struct WorkflowSheet: View {
                         if model.candidates.isEmpty { Text("尚未发现具体目录，可以手动添加。").foregroundStyle(.secondary) }
                         ForEach(model.candidates.indices, id: \.self) { index in let item = model.candidates[index]
                             Toggle(isOn: Binding(get: { model.chosenSources.contains(item.s("path")) }, set: { if $0 { model.chosenSources.insert(item.s("path")) } else { model.chosenSources.remove(item.s("path")) } })) {
-                                VStack(alignment: .leading, spacing: 3) { Text(item.s("path")).font(.callout).textSelection(.enabled); Text(item.s("label")).font(.caption).foregroundStyle(item.b("shared") ? Color.orange : Color.secondary) }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.s("path")).font(.callout).textSelection(.enabled)
+                                    Text(item.b("tiny") ? item.s("label") + " · 数据量极小（< 1 MB），默认不勾选" : item.s("label")).font(.caption).foregroundStyle(item.b("shared") ? Color.orange : Color.secondary)
+                                }
                             }.toggleStyle(.checkbox)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
@@ -453,7 +467,7 @@ struct RetainedCleanupSheet: View {
             Text(copy.s("folder")).font(.caption).textSelection(.enabled)
             Text("会先只读核对镜像身份，正在使用的工作卷不能清理。此操作永久删除该外置副本，不影响已还原的工作数据。")
             Text("请输入：" + expected); TextField("确认短语", text: $phrase)
-            HStack { Spacer(); Button("取消") { dismiss() }; Button("确认删除", role: .destructive) { dismiss(); model.send("delete_retained", ["copy_id": copy.s("id"), "archived": copy.b("archived"), "phrase": phrase], visible: true) { _ in model.refresh() } }.disabled(phrase != expected) }
+            HStack { Spacer(); Button("取消") { dismiss() }; Button("确认删除", role: .destructive) { dismiss(); model.send("delete_retained", ["copy_id": copy.s("id"), "archived": copy.b("archived"), "phrase": phrase], visible: true) { _ in model.refreshStatus() } }.disabled(phrase != expected) }
         }.padding(26).frame(width: 550)
     }
 }

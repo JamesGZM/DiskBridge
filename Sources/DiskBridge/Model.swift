@@ -123,13 +123,20 @@ final class BridgeModel: ObservableObject {
     @Published var disksLoading = false
     var measurementVersion: Int64 = 0
     var callbacks: [String: (Object) -> Void] = [:], pendingDates: [String: Date] = [:]
-    var timer: Timer?, lastHistory = Date.distantPast, lastStatus = Date.distantPast
+    var timer: Timer?, timerInterval: TimeInterval = 0, lastHistory = Date.distantPast, lastStatus = Date.distantPast
     var automaticVersion: Int64 = 0
     var statusPending = false
+    var statusRefreshQueued = false
+    var overviewTaskID: String?
+    var windowVisible = false
+    var catalogLoaded = false
+    var cachedAgentPID: Int32 = 0
+    var cachedServiceStamp: String?
+    var automaticStamp: String?, historyStamp: String?, sizesStamp: String?, taskDetailStamp: String?, lastSelectedTask: String?
     var authorizationPrompted = false
     let snapshotQueue = DispatchQueue(label: "DiskBridge.AppListCache", qos: .utility)
     var snapshotWork: DispatchWorkItem?
-    var openSettings: () -> Void = {}, openAuthorization: () -> Void = {}, refreshRegistration: () -> Void = {}, recheckAuthorization: () -> Void = {}, onAuthorizationRequired: () -> Void = {}
+    var openSettings: () -> Void = {}, openAuthorization: () -> Void = {}, refreshRegistration: () -> Void = {}, recheckAuthorization: () -> Void = {}, onAuthorizationRequired: () -> Void = {}, onStatusChanged: () -> Void = {}
 
     init(root: URL, runtime: URL) {
         self.root = root; self.runtime = runtime
@@ -144,9 +151,39 @@ final class BridgeModel: ObservableObject {
                 return BridgeApp(value: value)
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.poll() }
+        configureTimer()
     }
     deinit { timer?.invalidate(); snapshotWork?.cancel() }
+    var needsFastPoll: Bool {
+        windowVisible || !callbacks.isEmpty || tasks.contains(where: \.active) || ["running", "waiting"].contains(automatic.s("phase"))
+    }
+    func configureTimer() {
+        let desired: TimeInterval = needsFastPoll ? 0.5 : 5.0
+        guard timer == nil || timerInterval != desired else { return }
+        timer?.invalidate()
+        timerInterval = desired
+        let scheduled = Timer(timeInterval: desired, repeats: true) { [weak self] _ in self?.poll() }
+        scheduled.tolerance = desired >= 5 ? 1.0 : 0.1
+        RunLoop.main.add(scheduled, forMode: .common)
+        timer = scheduled
+    }
+    func setWindowVisible(_ visible: Bool) {
+        guard windowVisible != visible else { return }
+        windowVisible = visible
+        configureTimer()
+        if visible {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.windowVisible else { return }
+                self.poll()
+                if !self.catalogLoaded || self.apps.isEmpty {
+                    self.refresh(forceCatalog: false)
+                } else {
+                    self.refreshStatus()
+                    self.refreshDisks()
+                }
+            }
+        }
+    }
     var activeCount: Int { tasks.filter(\.active).count }
     func saveAppSnapshot() {
         let rows = apps.map(\.value), url = runtime.appendingPathComponent("app-list.json")
@@ -155,8 +192,10 @@ final class BridgeModel: ObservableObject {
         snapshotWork = work; snapshotQueue.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
     var measuringSizes: Bool { tasks.contains { $0.active && $0.value.s("action") == "scan_sizes" } }
-    func applyMeasurements(_ sizes: Object) {
-        apps = apps.map { app in
+    func applyMeasurements(_ sizes: Object, forceSave: Bool = false) {
+        var changed = false
+        let updated = apps.map { app -> BridgeApp in
+            if app.value.b("bytes_live") { return app }
             let row = sizes.o(app.id)
             guard row.n("version") == 2, row.s("location") == app.value.s("data_location", "internal"), row.n("updated_ns") != app.value.n("measurement_ns") else { return app }
             var value = app.value
@@ -164,9 +203,11 @@ final class BridgeModel: ObservableObject {
             else if row.s("status") == "not_found" { value["bytes"] = NSNull() }
             value["size_status"] = row.s("status"); value["size_note"] = row.s("note")
             value["measurement_ns"] = row.n("updated_ns")
+            changed = true
             return app.updating(value)
         }
-        saveAppSnapshot()
+        if changed { apps = updated }
+        if changed || forceSave { saveAppSnapshot() }
     }
     func applyDisks(_ result: [Object]) {
         disks = result
@@ -176,16 +217,23 @@ final class BridgeModel: ObservableObject {
     func mergeOverviewApps(_ rows: [Object]) {
         var previous: [String: BridgeApp] = [:], merged: [String: BridgeApp] = [:]
         for app in apps { previous[app.id] = app; if !app.value.b("managed") { merged[app.id] = app } }
+        var changed = false
         for row in rows {
             let id = row.s("id")
             var value = previous[id]?.value ?? [:]
             value.merge(row) { _, current in current }; value.removeValue(forKey: "measurement_ns")
             value.removeValue(forKey: "status_cached")
+            if let prior = previous[id]?.value {
+                if !NSDictionary(dictionary: prior).isEqual(to: value) { changed = true }
+            } else {
+                changed = true
+            }
             merged[id] = BridgeApp(value: value)
         }
-        apps = Array(merged.values)
-        if let sizes = try? readObject(runtime.appendingPathComponent("sizes.json")) { applyMeasurements(sizes) }
-        else { saveAppSnapshot() }
+        if merged.count != apps.count { changed = true }
+        if changed { apps = Array(merged.values) }
+        if let sizes = try? readObject(runtime.appendingPathComponent("sizes.json")) { applyMeasurements(sizes, forceSave: changed) }
+        else if changed { saveAppSnapshot() }
     }
     var visibleApps: [BridgeApp] {
         let values = apps.filter { $0.matches(search) &&
@@ -223,6 +271,7 @@ final class BridgeModel: ObservableObject {
     func authorization(_ required: Bool) {
         needsAuthorization = required; authorizationChecked = true
         if required && !authorizationPrompted { authorizationPrompted = true; onAuthorizationRequired() }
+        onStatusChanged()
     }
     func destination(_ path: Object) -> String {
         let disk = disks.first { $0.s("uuid").lowercased() == path.s("volume_uuid").lowercased() }
@@ -231,71 +280,165 @@ final class BridgeModel: ObservableObject {
         return name + (disk == nil ? (disksLoading ? "（读取中）" : "（未连接）") : "") + " / " + path.s("folder")
     }
     var visibleTasks: [BridgeTask] { tasks.filter { taskFilter == "all" || (taskFilter == "active" ? $0.active : taskFilter == "complete" ? $0.phase == "complete" : $0.attention) } }
-    func send(_ action: String, _ values: Object = [:], visible: Bool = false, completion: @escaping (Object) -> Void = { _ in }) {
+    func agentRecentlyAlive() -> Bool {
+        let url = runtime.appendingPathComponent("service.json")
+        guard let statValue = try? fileStat(url.path) else { return false }
+        let updated = Double(statValue.st_mtimespec.tv_sec) + Double(statValue.st_mtimespec.tv_nsec) / 1e9
+        guard Date().timeIntervalSince1970 - updated < 15 else { return false }
+        let stampValue = "\(statValue.st_dev):\(statValue.st_ino):\(statValue.st_size):\(statValue.st_mtimespec.tv_sec):\(statValue.st_mtimespec.tv_nsec)"
+        if stampValue != cachedServiceStamp {
+            cachedServiceStamp = stampValue
+            cachedAgentPID = Int32(((try? readObject(url))?.n("pid")) ?? 0)
+        }
+        guard cachedAgentPID > 0 else { return false }
+        return kill(cachedAgentPID, 0) == 0 || errno == EPERM
+    }
+    @discardableResult func send(_ action: String, _ values: Object = [:], visible: Bool = false, completion: @escaping (Object) -> Void = { _ in }) -> String? {
         let id = UUID().uuidString
         do {
             try writeObject(["action": action, "values": values], to: runtime.appendingPathComponent("inbox/\(id).json"))
             callbacks[id] = completion; pendingDates[id] = Date()
             if visible { selectedTask = id; page = "tasks" }
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["kickstart", "gui/\(getuid())/\(NativeInstaller.agentLabel)"]
-            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; try? process.run()
-        } catch { self.error = error.localizedDescription }
+            configureTimer()
+            if !agentRecentlyAlive() {
+                let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                process.arguments = ["kickstart", "gui/\(getuid())/\(NativeInstaller.agentLabel)"]
+                process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; try? process.run()
+            }
+            return id
+        } catch { self.error = error.localizedDescription; return nil }
+    }
+    func refreshDisks() {
+        guard !disksLoading else { return }
+        disksLoading = true
+        let taskID = send("disks") { response in
+            self.disksLoading = false
+            self.applyDisks(response["result"] as? [Object] ?? [])
+            try? writeObject(self.diskHistory, to: self.runtime.appendingPathComponent("disks.json"))
+        }
+        if taskID == nil { disksLoading = false }
+    }
+    func refreshStatus() {
+        guard !statusPending else { statusRefreshQueued = true; return }
+        lastStatus = Date(); statusPending = true; statusRefreshQueued = false
+        let taskID = send("overview") { response in
+            self.statusPending = false; self.overviewTaskID = nil
+            if let result = response["result"] as? Object {
+                self.mergeOverviewApps(result.list("apps"))
+                self.preferences = result.o("preferences")
+                self.retained = result.list("retained_copies")
+                self.archivedBackups = result.list("archived_backups").map { BridgeApp(value: $0) }
+                if result.b("requires_authorization") { self.authorization(true) }
+            }
+            self.onStatusChanged()
+            if self.statusRefreshQueued {
+                self.statusRefreshQueued = false
+                self.refreshStatus()
+            }
+        }
+        overviewTaskID = taskID
+        if taskID == nil { statusPending = false }
     }
     func poll() {
-        automatic = (try? readObject(runtime.appendingPathComponent("automatic.json"))) ?? [:]
+        var statusChanged = false
+        let automaticURL = runtime.appendingPathComponent("automatic.json")
+        let nextAutomaticStamp = fileModificationStamp(automaticURL.path)
+        if nextAutomaticStamp != automaticStamp {
+            automaticStamp = nextAutomaticStamp
+            let nextAutomatic = (try? readObject(automaticURL)) ?? [:]
+            if !NSDictionary(dictionary: nextAutomatic).isEqual(to: automatic) {
+                automatic = nextAutomatic
+                statusChanged = true
+            }
+        }
         for (id, callback) in Array(callbacks) {
             guard let row = try? readObject(runtime.appendingPathComponent("tasks/\(id).json")) else {
                 if Date().timeIntervalSince(pendingDates[id] ?? Date()) > 25 {
                     callbacks.removeValue(forKey: id); pendingDates.removeValue(forKey: id)
-                    error = "后台尚未接收任务，请在设置中检查原生后台和授权。"; loading = false; planBusy = false
+                    if id == overviewTaskID {
+                        statusPending = false; overviewTaskID = nil; statusRefreshQueued = false
+                    }
+                    error = "后台尚未接收任务，请在设置中检查原生后台和授权。"; loading = false; planBusy = false; disksLoading = false
+                    statusChanged = true
                 }; continue
             }
             if row.s("action") == "disks", let partial = row["result"] as? [Object] { applyDisks(partial) }
             if ["complete", "failed", "stopped", "interrupted"].contains(row.s("phase")) {
                 callbacks.removeValue(forKey: id); pendingDates.removeValue(forKey: id)
+                if id == overviewTaskID { statusPending = false; overviewTaskID = nil }
                 if row.s("phase") != "complete" { error = row.s("message"); if row.s("reason") == "authorization" { authorization(true) } }
                 callback(row)
                 if !publicTaskAction(row.s("action")) { try? nativeFM.removeItem(at: runtime.appendingPathComponent("tasks/\(id).json")) }
+                statusChanged = true
             }
         }
-        if let sizes = try? readObject(runtime.appendingPathComponent("sizes.json")), sizes.n("_updated_ns") != measurementVersion {
-            measurementVersion = sizes.n("_updated_ns"); applyMeasurements(sizes)
+        if windowVisible {
+            let sizesURL = runtime.appendingPathComponent("sizes.json")
+            let nextSizesStamp = fileModificationStamp(sizesURL.path)
+            if nextSizesStamp != sizesStamp {
+                sizesStamp = nextSizesStamp
+                if let sizes = try? readObject(sizesURL), sizes.n("_updated_ns") != measurementVersion {
+                    measurementVersion = sizes.n("_updated_ns"); applyMeasurements(sizes)
+                }
+            }
         }
-        if Date().timeIntervalSince(lastHistory) >= 1 {
-            let urls = (try? nativeFM.contentsOfDirectory(at: runtime.appendingPathComponent("history"), includingPropertiesForKeys: nil)) ?? []
-            tasks = urls.compactMap { try? readObject($0) }.map { BridgeTask(value: $0) }.sorted { $0.value.n("created_ns") > $1.value.n("created_ns") }
+        let historyDir = runtime.appendingPathComponent("history")
+        if Date().timeIntervalSince(lastHistory) >= (windowVisible ? 1.0 : 5.0) {
             lastHistory = Date()
-        }
-        if let selectedTask { taskDetail = (try? readObject(runtime.appendingPathComponent("tasks/\(selectedTask).json"))) ?? [:] }
-        let version = automatic.n("finished_ns")
-        if !apps.isEmpty && !statusPending && (Date().timeIntervalSince(lastStatus) > 10 || version != automaticVersion) {
-            automaticVersion = version; lastStatus = Date(); statusPending = true
-            send("overview") { response in
-                self.statusPending = false
-                guard let result = response["result"] as? Object else { return }
-                self.mergeOverviewApps(result.list("apps"))
-                if result.b("requires_authorization") { self.authorization(true) }
+            let urls = (try? nativeFM.contentsOfDirectory(at: historyDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            let composite = urls.map { url -> String in
+                let stamp = fileModificationStamp(url.path) ?? ""
+                return url.lastPathComponent + ":" + stamp
+            }.sorted().joined(separator: "|")
+            if composite != historyStamp {
+                historyStamp = composite
+                let nextTasks = urls.compactMap { try? readObject($0) }.map { BridgeTask(value: $0) }.sorted { $0.value.n("created_ns") > $1.value.n("created_ns") }
+                let oldSummary = tasks.map { "\($0.id):\($0.phase):\($0.value.n("updated_ns"))" }
+                let newSummary = nextTasks.map { "\($0.id):\($0.phase):\($0.value.n("updated_ns"))" }
+                if oldSummary != newSummary {
+                    tasks = nextTasks
+                    statusChanged = true
+                }
             }
         }
+        if windowVisible {
+            if let selectedTask {
+                let detailURL = runtime.appendingPathComponent("tasks/\(selectedTask).json")
+                let nextDetailStamp = fileModificationStamp(detailURL.path)
+                if selectedTask != lastSelectedTask || nextDetailStamp != taskDetailStamp {
+                    lastSelectedTask = selectedTask; taskDetailStamp = nextDetailStamp
+                    let nextDetail = (try? readObject(detailURL)) ?? [:]
+                    if !NSDictionary(dictionary: nextDetail).isEqual(to: taskDetail) { taskDetail = nextDetail }
+                }
+            } else if !taskDetail.isEmpty {
+                lastSelectedTask = nil; taskDetailStamp = nil; taskDetail = [:]
+            }
+        }
+        let version = automatic.n("finished_ns")
+        let automaticFinished = version != automaticVersion && version != 0
+        if !apps.isEmpty && !statusPending && (automaticFinished || (windowVisible && Date().timeIntervalSince(lastStatus) > 20)) {
+            automaticVersion = version
+            refreshStatus()
+        }
+        configureTimer()
+        if statusChanged { onStatusChanged() }
     }
     func refresh(forceCatalog: Bool = false) {
         guard !loading else { return }
-        loading = true; disksLoading = true
-        send("catalog", ["force": forceCatalog]) { response in
+        loading = true
+        let taskID = send("catalog", ["force": forceCatalog]) { response in
             self.loading = false
-            guard let result = response["result"] as? Object else { return }
+            guard let result = response["result"] as? Object else { self.onStatusChanged(); return }
+            self.catalogLoaded = true
             self.apps = result.list("apps").map { BridgeApp(value: $0) }; self.preferences = result.o("preferences")
-            if let sizes = try? readObject(self.runtime.appendingPathComponent("sizes.json")) { self.applyMeasurements(sizes) }
+            if let sizes = try? readObject(self.runtime.appendingPathComponent("sizes.json")) { self.applyMeasurements(sizes, forceSave: true) }
             else { self.saveAppSnapshot() }
             self.retained = result.list("retained_copies"); if result.b("requires_authorization") { self.authorization(true) }
             self.archivedBackups = result.list("archived_backups").map { BridgeApp(value: $0) }
+            self.onStatusChanged()
         }
-        send("disks") { response in
-            self.disksLoading = false
-            self.applyDisks(response["result"] as? [Object] ?? [])
-            try? writeObject(self.diskHistory, to: self.runtime.appendingPathComponent("disks.json"))
-        }
+        if taskID == nil { loading = false }
+        refreshDisks()
     }
     func beginFlow(_ app: BridgeApp) {
         selection = app.id; plan = nil; error = ""
@@ -309,7 +452,9 @@ final class BridgeModel: ObservableObject {
         send("candidates", ["app_id": app.id]) { response in
             guard self.flow?.app.id == app.id else { return }
             self.candidates = response["result"] as? [Object] ?? []
-            self.chosenSources = Set(self.candidates.filter { !$0.b("shared") }.map { $0.s("path") })
+            let nonShared = self.candidates.filter { !$0.b("shared") }
+            let preferred = nonShared.filter { $0.b("recommended", true) }
+            self.chosenSources = Set((preferred.isEmpty ? nonShared : preferred).map { $0.s("path") })
         }
     }
     func addSources() {
@@ -332,13 +477,13 @@ final class BridgeModel: ObservableObject {
         let action = flow.kind == "restore" ? "rollback" : "migrate"
         let values: Object = flow.kind == "restore" ? ["app_id": flow.app.id, "confirmed": true] : ["plan_id": plan.s("plan_id")]
         self.flow = nil; self.plan = nil
-        send(action, values, visible: true) { _ in self.refresh() }
+        send(action, values, visible: true) { _ in self.refreshStatus() }
     }
     func perform(_ action: String, app: BridgeApp, values: Object = [:]) {
         var value = values; value["app_id"] = app.id
-        send(action, value, visible: true) { _ in self.refresh() }
+        send(action, value, visible: true) { _ in self.refreshStatus() }
     }
-    func setting(_ app: BridgeApp, _ field: String, _ value: Bool) { send("app_settings", ["app_id": app.id, field: value]) { _ in self.refresh() } }
+    func setting(_ app: BridgeApp, _ field: String, _ value: Bool) { send("app_settings", ["app_id": app.id, field: value]) { _ in self.refreshStatus() } }
     func preference(_ key: String, _ value: Any) {
         send("set_preferences", [key: value]) { response in
             if let value = response["result"] as? Object { self.preferences = value }
@@ -349,7 +494,7 @@ final class BridgeModel: ObservableObject {
         send("prepare_launch", ["app_id": app.id], visible: true) { response in
             let result = response.o("result").o(app.id)
             if result.b("ok"), !result.s("app_path").isEmpty { NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: result.s("app_path")), configuration: .init(), completionHandler: nil) }
-            self.refresh()
+            self.refreshStatus()
         }
     }
 }

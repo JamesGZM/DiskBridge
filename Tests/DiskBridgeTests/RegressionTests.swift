@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import DiskBridge
 
 private final class RoleFixtureSystem: NativeSystem {
@@ -435,5 +436,319 @@ final class RegressionTests: XCTestCase {
         XCTAssertThrowsError(try NativeInstaller.dataRoot(home: home, runtime: runtime))
         try writeObject(["root": "/"], to: runtime.appendingPathComponent("settings.json"))
         XCTAssertThrowsError(try NativeInstaller.dataRoot(home: home, runtime: runtime))
+    }
+
+    func testCommandClosesPipeFileDescriptorsWithoutLeaking() throws {
+        func openFDCount() -> Int {
+            ((try? nativeFM.contentsOfDirectory(atPath: "/dev/fd")) ?? []).count
+        }
+        let system = NativeSystem()
+        _ = try system.run("/bin/echo", ["warmup"])
+        let before = openFDCount()
+        for _ in 0..<80 {
+            let data = try system.run("/bin/echo", ["ok"])
+            XCTAssertEqual(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines), "ok")
+        }
+        let after = openFDCount()
+        XCTAssertLessThanOrEqual(after - before, 4, "Pipe FDs leaked across subprocess runs (before=\(before), after=\(after))")
+    }
+
+    func testOverviewBatchesMountProbesAndSkipsMutatingApps() throws {
+        final class CountingProbeSystem: NativeSystem {
+            let drive: String
+            let mountPoints: [String: String]
+            var hdiutilCalls = 0
+            var diskInfoCalls = 0
+            init(drive: String, mountPoints: [String: String]) { self.drive = drive; self.mountPoints = mountPoints }
+            override func isMountPoint(_ path: String) -> Bool { mountPoints[path] != nil }
+            override func diskInfo(_ path: String) throws -> Object {
+                diskInfoCalls += 1
+                if path.lowercased() == "drive-uuid" {
+                    return ["VolumeUUID": "DRIVE-UUID", "MountPoint": drive, "Internal": false, "WritableVolume": true, "FilesystemType": "exfat", "DeviceIdentifier": "disk99s1"]
+                }
+                return ["VolumeUUID": "VOL-UUID", "DeviceIdentifier": "disk100s1"]
+            }
+            override func volume(_ uuid: String) throws -> Object {
+                return ["uuid": uuid, "path": drive, "name": "Drive", "device": "disk99s1", "free": Int64(10_000_000_000), "capacity": Int64(20_000_000_000), "filesystem": "APFS"]
+            }
+            override func plist(_ executable: String, _ args: [String]) throws -> Object {
+                if executable == "/usr/bin/hdiutil" && args == ["info", "-plist"] {
+                    hdiutilCalls += 1
+                    let images: [Object] = mountPoints.map { target, image in
+                        ["image-path": image, "system-entities": [["mount-point": target]]]
+                    }
+                    return ["images": images]
+                }
+                return try super.plist(executable, args)
+            }
+        }
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let drive = base.appendingPathComponent("drive")
+        try privateDirectory(drive)
+        let store = try NativeStore(base.appendingPathComponent("meta"))
+        var mountMap: [String: String] = [:]
+        var apps: Object = [:], records: Object = [:]
+        for index in 0..<4 {
+            let source = base.appendingPathComponent("mnt-\(index)")
+            try privateDirectory(source)
+            let recordID = "rec-\(index)"
+            try writeObject(["id": recordID], to: source.appendingPathComponent(volumeMarker))
+            let folder = "Cache/Multi/dir-\(index)"
+            let imgPath = drive.appendingPathComponent(folder + "/Data.asif").path
+            try privateDirectory(URL(fileURLWithPath: imgPath).deletingLastPathComponent())
+            try Data("asif".utf8).write(to: URL(fileURLWithPath: imgPath))
+            mountMap[source.path] = imgPath
+            let key = "multi__\(index)"
+            apps[key] = ["name": "Multi", "parent_id": "multi", "bundle_id": "org.fixture.multi", "app_path": "/Applications/Multi.app",
+                         "mount_point": source.path, "volume_uuid": "DRIVE-UUID", "folder": folder, "capacity_gib": 128, "enabled": true]
+            records[key] = ["id": recordID, "phase": "active", "source": source.path, "image_name": "Data.asif", "user_confirmed": true]
+        }
+        store.apps = apps; store.records = records; try store.save()
+        let system = CountingProbeSystem(drive: drive.path, mountPoints: mountMap)
+        let service = try NativeService(root: store.root, runtime: base.appendingPathComponent("runtime"), system: system)
+        let summary = try service.overview(NativeTask("overview"), includeCatalog: false)
+        XCTAssertEqual(summary.list("apps").first?.b("mounted"), true)
+        XCTAssertEqual(system.hdiutilCalls, 1, "overview must invoke hdiutil info at most once across all 4 mount points")
+
+        system.hdiutilCalls = 0
+        let busySummary = try service.withMutation(appID: "multi") {
+            try service.overview(NativeTask("overview"), includeCatalog: false)
+        }
+        XCTAssertEqual(busySummary.list("apps").first?.s("availability"), "busy")
+        XCTAssertEqual(system.hdiutilCalls, 0, "overview must not probe an app currently being mutated")
+    }
+
+    func testCatalogDoesNotAutoStartSizeScanAndExternalSizesUseVolumeMetadata() throws {
+        final class VolumeBytesFixtureSystem: MountedFixtureSystem {
+            var duCalls = 0
+            override func mountedVolumeBytes(_ paths: [String]) -> Int64? { 123_456_789 }
+            override func dataBytes(_ paths: [String], task: NativeTask) throws -> Int64 {
+                duCalls += 1
+                return 999
+            }
+        }
+        let (base, store, _, _) = try mountedFixture()
+        defer { try? nativeFM.removeItem(at: base) }
+        let system = VolumeBytesFixtureSystem(drive: base.appendingPathComponent("drive").path, source: store.apps.o("fixture").s("mount_point"))
+        let service = try NativeService(root: store.root, runtime: base.appendingPathComponent("runtime"), system: system)
+        service.cachedApplications = []
+        service.catalogDate = Date()
+        service.catalogRoots = applicationRootStamps()
+        let catalog = try service.execute("catalog", values: [:], task: NativeTask("catalog")) as? Object
+        XCTAssertNotNil(catalog)
+        XCTAssertFalse(service.measurementsRunning, "catalog must not automatically launch background size scans")
+        let measured = try service.measureApplication("fixture", app: store.apps.o("fixture"), task: NativeTask("estimate"))
+        XCTAssertEqual(measured.n("bytes"), 123_456_789)
+        XCTAssertEqual(system.duCalls, 0, "external mounted volumes must read size from volume metadata without running du")
+    }
+
+    func testTinyCandidateDirectoriesAreMarkedNotRecommendedByDefault() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let support = base.appendingPathComponent("Library/Containers/org.fixture.chat/Data/Library/Application Support")
+        let largeDir = support.appendingPathComponent("MainData")
+        let tinyDir = support.appendingPathComponent("TinyConfig")
+        try privateDirectory(largeDir); try privateDirectory(tinyDir)
+        try Data(repeating: 1, count: 1_200_000).write(to: largeDir.appendingPathComponent("db.sqlite"))
+        try Data("ok".utf8).write(to: tinyDir.appendingPathComponent("flag.txt"))
+        let app: Object = ["name": "Chat", "file_name": "Chat", "bundle_id": "org.fixture.chat", "app_path": base.appendingPathComponent("Chat.app").path]
+        let candidates = candidatesFor(app, system: FixtureSystem(base.path), homeRoot: base.path)
+        let large = candidates.first { $0.s("path") == largeDir.path }
+        let tiny = candidates.first { $0.s("path") == tinyDir.path }
+        XCTAssertEqual(large?.b("recommended"), true)
+        XCTAssertEqual(large?.b("tiny"), false)
+        XCTAssertEqual(tiny?.b("recommended"), false)
+        XCTAssertEqual(tiny?.b("tiny"), true)
+    }
+
+    func testImageResolutionSupportsASIFAndLegacySparsebundleSafely() throws {
+        final class FormatFixtureSystem: NativeSystem {
+            let drive: String
+            var asifEnabled: Bool
+            init(_ drive: String, asif: Bool) { self.drive = drive; self.asifEnabled = asif }
+            override var supportsASIF: Bool { asifEnabled }
+            override func volume(_ uuid: String) throws -> Object {
+                guard uuid == "FIXTURE" else { throw DBError("wrong UUID", "disk_not_ready") }
+                return ["uuid": uuid, "path": drive, "free": Int64(10_000_000_000_000), "name": "Fixture"]
+            }
+        }
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let drive = base.appendingPathComponent("drive"), folder = drive.appendingPathComponent("Cache/App")
+        try privateDirectory(folder)
+        let store = try NativeStore(base.appendingPathComponent("meta"))
+        let profile: Object = ["name": "App", "app_path": "/Applications/App.app", "bundle_id": "org.fixture.app",
+                               "mount_point": base.appendingPathComponent("data/app/sub/leaf").path,
+                               "volume_uuid": "FIXTURE", "folder": "Cache/App", "capacity_gib": 128]
+        let asifEngine = NativeEngine(store, system: FormatFixtureSystem(drive.path, asif: true))
+        let legacyEngine = NativeEngine(store, system: FormatFixtureSystem(drive.path, asif: false))
+        XCTAssertTrue(try asifEngine.imageFor(profile, creating: true).hasSuffix("/Data.asif"))
+        XCTAssertTrue(try legacyEngine.imageFor(profile, creating: true).hasSuffix("/Data.sparsebundle"))
+
+        let bundlePath = folder.appendingPathComponent("Data.sparsebundle").path
+        try privateDirectory(URL(fileURLWithPath: bundlePath))
+        XCTAssertEqual(try asifEngine.imageFor(profile), bundlePath)
+        XCTAssertTrue(isDiskImagePath(bundlePath))
+
+        let asifPath = folder.appendingPathComponent("Data.asif").path
+        try Data("asif".utf8).write(to: URL(fileURLWithPath: asifPath))
+        XCTAssertTrue(isDiskImagePath(asifPath))
+        XCTAssertThrowsError(try asifEngine.imageFor(profile), "ambiguous dual images without recorded image_name must fail")
+        XCTAssertEqual(try asifEngine.imageFor(profile, record: ["image_name": "Data.asif"]), asifPath)
+
+        try nativeFM.removeItem(atPath: bundlePath)
+        XCTAssertEqual(try asifEngine.imageFor(profile), asifPath, "CLI-converted Data.asif must be picked up automatically once old sparsebundle is moved away")
+    }
+
+    func testModelPollSkipsUnchangedPublishesAndResetsOverviewTimeout() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let runtime = base.appendingPathComponent("runtime")
+        try privateDirectory(runtime.appendingPathComponent("history"))
+        try writeObject(["phase": "complete", "finished_ns": 100], to: runtime.appendingPathComponent("automatic.json"))
+        let model = BridgeModel(root: base, runtime: runtime)
+        XCTAssertEqual(model.timerInterval, 5.0)
+        model.poll()
+        var emissions = 0
+        let cancellable = model.objectWillChange.sink { _ in emissions += 1 }
+        defer { cancellable.cancel() }
+        for _ in 0..<5 { model.poll() }
+        XCTAssertEqual(emissions, 0, "unchanged files must not trigger SwiftUI objectWillChange publishes")
+
+        model.statusPending = true
+        model.overviewTaskID = "stale-overview-id"
+        model.callbacks["stale-overview-id"] = { _ in }
+        model.pendingDates["stale-overview-id"] = Date().addingTimeInterval(-30)
+        model.poll()
+        XCTAssertFalse(model.statusPending, "timed-out overview request must clear statusPending")
+        XCTAssertNil(model.overviewTaskID)
+    }
+
+    func testASIFCreateAttachNoatimeMetadataAndEject() throws {
+        let system = NativeSystem()
+        guard system.supportsASIF else { throw XCTSkip("ASIF requires macOS 26 or newer.") }
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try privateDirectory(base)
+        let mountPoint = base.appendingPathComponent("mnt").path
+        try privateDirectory(URL(fileURLWithPath: mountPoint))
+        defer {
+            if mounted(mountPoint) { try? system.detach(mountPoint) }
+            try? nativeFM.removeItem(at: base)
+        }
+        let imagePath = base.appendingPathComponent("Data.asif").path
+        let task = NativeTask("asif-test")
+        try system.createImage(imagePath, capacity: 1, label: "DiskBridgeTest", task: task)
+        XCTAssertTrue(isDiskImagePath(imagePath))
+        try system.attach(imagePath, mountPoint, task: task)
+        XCTAssertTrue(mounted(mountPoint))
+        let mountOutput = String(decoding: try system.run("/sbin/mount", []), as: UTF8.self)
+        let mountLine = mountOutput.split(separator: "\n").first { $0.contains(mountPoint) }
+        XCTAssertNotNil(mountLine)
+        XCTAssertTrue(mountLine?.contains("noatime") == true, "mounted volume must enable noatime")
+        XCTAssertTrue(mountLine?.contains("nobrowse") == true, "mounted volume must enable nobrowse")
+        let fastUUID = try system.mountedVolumeUUID(mountPoint)
+        let diskutilUUID = try system.diskInfo(mountPoint).s("VolumeUUID")
+        XCTAssertEqual(fastUUID.lowercased(), diskutilUUID.lowercased())
+        XCTAssertNotNil(system.mountedVolumeBytes([mountPoint]))
+        try system.detach(mountPoint)
+        XCTAssertFalse(mounted(mountPoint))
+    }
+
+    func testTinyCandidateDirectoryDoesNotMisclassifyLargePackageOrDeepEmptyTree() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let withPackage = base.appendingPathComponent("PackageParent")
+        let pkg = withPackage.appendingPathComponent("Archive.rtfd")
+        try privateDirectory(pkg)
+        try Data(repeating: 7, count: 1_200_000).write(to: pkg.appendingPathComponent("payload.bin"))
+        XCTAssertFalse(isTinyCandidateDirectory(withPackage.path), "directory containing a large package must not be classified as tiny")
+
+        let deepEmpty = base.appendingPathComponent("DeepEmpty")
+        try privateDirectory(deepEmpty)
+        for index in 0..<220 {
+            try privateDirectory(deepEmpty.appendingPathComponent("sub-\(index)"))
+        }
+        XCTAssertFalse(isTinyCandidateDirectory(deepEmpty.path), "directory exceeding entry threshold must terminate early and return false")
+    }
+
+    func testProbeBatchIsThreadIsolatedAndInvalidatesAcrossThreads() throws {
+        final class ThreadProbeSystem: NativeSystem {
+            let lock = NSLock()
+            var hdiutilCalls = 0
+            override func plist(_ executable: String, _ args: [String]) throws -> Object {
+                if executable == "/usr/bin/hdiutil" && args == ["info", "-plist"] {
+                    let count = lock.locked { () -> Int in hdiutilCalls += 1; return hdiutilCalls }
+                    return ["images": [["image-path": "/tmp/img-\(count).asif", "system-entities": [["mount-point": "/tmp/mnt"]]]]]
+                }
+                return try super.plist(executable, args)
+            }
+        }
+        let system = ThreadProbeSystem()
+        try system.withProbeBatch {
+            let first = try system.imageAt("/tmp/mnt")
+            let second = try system.imageAt("/tmp/mnt")
+            XCTAssertEqual(first, second)
+            XCTAssertEqual(system.lock.locked { system.hdiutilCalls }, 1)
+
+            let otherDone = expectation(description: "other thread does not inherit thread A probe cache")
+            var otherImage: String?
+            DispatchQueue.global().async {
+                otherImage = try? system.imageAt("/tmp/mnt")
+                system.invalidateProbeCache()
+                otherDone.fulfill()
+            }
+            wait(for: [otherDone], timeout: 5)
+            XCTAssertNotEqual(otherImage, first, "thread B must not reuse thread A's probe batch")
+
+            let afterInvalidation = try system.imageAt("/tmp/mnt")
+            XCTAssertNotEqual(afterInvalidation, first, "cross-thread invalidateProbeCache must invalidate thread A's batch")
+            XCTAssertEqual(system.lock.locked { system.hdiutilCalls }, 3)
+        }
+    }
+
+    func testRefreshStatusQueuesFollowUpAndPreservesLiveExternalBytes() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let runtime = base.appendingPathComponent("runtime")
+        try privateDirectory(runtime.appendingPathComponent("inbox"))
+        try privateDirectory(runtime.appendingPathComponent("tasks"))
+        try writeObject(["pid": Int64(getpid()), "updated_ns": stamp(), "native": true], to: runtime.appendingPathComponent("service.json"))
+
+        let model = BridgeModel(root: base, runtime: runtime)
+        try writeObject(["fixture": ["version": 2, "location": "external", "bytes": 50_000, "status": "ready", "updated_ns": 100]], to: runtime.appendingPathComponent("sizes.json"))
+        let liveRow: Object = ["id": "fixture", "name": "Fixture", "managed": true, "migration_state": "migrated", "data_location": "external", "mounted": true, "bytes": 900_000, "bytes_live": true]
+        model.mergeOverviewApps([liveRow])
+        XCTAssertEqual(model.apps.first?.value.n("bytes"), 900_000, "stale sizes.json must not overwrite live external volume bytes")
+
+        var unchangedEmissions = 0
+        let cancellable = model.objectWillChange.sink { _ in unchangedEmissions += 1 }
+        model.mergeOverviewApps([liveRow])
+        cancellable.cancel()
+        XCTAssertEqual(unchangedEmissions, 0, "identical overview payload must not emit @Published apps updates")
+
+        model.refreshStatus()
+        XCTAssertTrue(model.statusPending)
+        guard let firstID = model.overviewTaskID else { XCTFail("expected overview task id"); return }
+        model.refreshStatus()
+        XCTAssertTrue(model.statusRefreshQueued, "concurrent refreshStatus must queue a follow-up instead of dropping")
+
+        try writeObject(["id": firstID, "action": "overview", "phase": "complete", "result": ["apps": []]], to: runtime.appendingPathComponent("tasks/\(firstID).json"))
+        model.poll()
+        XCTAssertTrue(model.statusPending, "queued follow-up overview must start immediately after first completes")
+        XCTAssertFalse(model.statusRefreshQueued)
+        XCTAssertNotEqual(model.overviewTaskID, firstID)
+    }
+
+    func testAgentAliveCheckDetectsExitedProcessImmediately() throws {
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let runtime = base.appendingPathComponent("runtime")
+        try privateDirectory(runtime)
+        let model = BridgeModel(root: base, runtime: runtime)
+        try writeObject(["pid": Int64(getpid()), "updated_ns": stamp(), "native": true], to: runtime.appendingPathComponent("service.json"))
+        XCTAssertTrue(model.agentRecentlyAlive())
+        try writeObject(["pid": Int64(999_999), "updated_ns": stamp(), "native": true], to: runtime.appendingPathComponent("service.json"))
+        XCTAssertFalse(model.agentRecentlyAlive(), "dead PID must trigger immediate kickstart even if service.json is fresh")
     }
 }

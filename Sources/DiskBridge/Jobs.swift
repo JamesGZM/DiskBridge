@@ -19,10 +19,12 @@ extension NativeService {
             task.merge(["group_id": id]); task.identify(id, name)
             var alreadyReady = false
             do {
-                let checked = NativeEngine(store, system: system, task: task)
-                alreadyReady = try keys.allSatisfy {
-                    guard ["active", "active_unconfirmed"].contains(store.records.o($0).s("phase")) else { return false }
-                    return try checked.isMounted($0)
+                alreadyReady = try system.withProbeBatch {
+                    let checked = NativeEngine(store, system: system, task: task)
+                    return try keys.allSatisfy {
+                        guard ["active", "active_unconfirmed"].contains(store.records.o($0).s("phase")) else { return false }
+                        return try checked.isMounted($0)
+                    }
                 }
                 if alreadyReady {
                     let needsOpening = automatic ? try automaticOpenNeeded(id, keys: keys, store: store) : false
@@ -31,26 +33,30 @@ extension NativeService {
                         task.merge(["results": results]); continue
                     }
                 }
-                let lock = automatic ? try store.lock("挂载 " + name) : try waitForLock(task, label: "挂载 " + name)
-                defer { withExtendedLifetime(lock) {} }
-                let current = try NativeStore(root), keys = groupKeys(current, id), engine = NativeEngine(current, system: system, task: task)
-                guard !keys.isEmpty else { continue }
-                if automatic {
-                    guard current.config.b("automatic_mount", true), !stateLock.locked({ suspended.contains(id) }),
-                          keys.allSatisfy({ current.apps.o($0).b("enabled") && current.records.o($0).s("phase") == "active" && current.records.o($0).b("user_confirmed") }) else { continue }
+                let row: Object = try withMutation(appID: id) {
+                    let lock = automatic ? try store.lock("挂载 " + name) : try waitForLock(task, label: "挂载 " + name)
+                    defer { withExtendedLifetime(lock) {} }
+                    let current = try NativeStore(root), keys = groupKeys(current, id), engine = NativeEngine(current, system: system, task: task)
+                    guard !keys.isEmpty else { return [:] }
+                    if automatic {
+                        guard current.config.b("automatic_mount", true), !stateLock.locked({ suspended.contains(id) }),
+                              keys.allSatisfy({ current.apps.o($0).b("enabled") && current.records.o($0).s("phase") == "active" && current.records.o($0).b("user_confirmed") }) else { return [:] }
+                    }
+                    let wasReady = system.withProbeBatch { keys.allSatisfy { (try? engine.isMounted($0)) == true } }
+                    if !wasReady {
+                        let ledgerURL = runtime.appendingPathComponent("opened.json")
+                        var ledger = try readObject(ledgerURL, fallback: [:]); ledger.removeValue(forKey: id)
+                        try writeObject(ledger, to: ledgerURL)
+                    }
+                    for key in keys {
+                        if current.records.o(key).s("phase") == "rolled_back" && !requested.isEmpty { continue }
+                        _ = try engine.mount(key)
+                    }
+                    var value: Object = ["name": name, "ok": true, "phase": "complete", "message": "挂载就绪", "app_path": current.apps.o(keys[0]).s("app_path")]
+                    if automatic || (!wasReady && task.snapshot().s("action") != "prepare_launch") { do { try automaticOpen(id, keys: keys, store: current) } catch { value["launch_note"] = error.localizedDescription } }
+                    return value
                 }
-                let wasReady = keys.allSatisfy { (try? engine.isMounted($0)) == true }
-                if !wasReady {
-                    let ledgerURL = runtime.appendingPathComponent("opened.json")
-                    var ledger = try readObject(ledgerURL, fallback: [:]); ledger.removeValue(forKey: id)
-                    try writeObject(ledger, to: ledgerURL)
-                }
-                for key in keys {
-                    if current.records.o(key).s("phase") == "rolled_back" && !requested.isEmpty { continue }
-                    _ = try engine.mount(key)
-                }
-                var row: Object = ["name": name, "ok": true, "phase": "complete", "message": "挂载就绪", "app_path": current.apps.o(keys[0]).s("app_path")]
-                if automatic || (!wasReady && task.snapshot().s("action") != "prepare_launch") { do { try automaticOpen(id, keys: keys, store: current) } catch { row["launch_note"] = error.localizedDescription } }
+                if row.isEmpty { continue }
                 results[id] = row
             } catch {
                 let error = error as? DBError ?? DBError(error.localizedDescription)
@@ -98,7 +104,7 @@ extension NativeService {
     }
     func automaticOpenToken(_ keys: [String], store: NativeStore) throws -> String? {
         guard keys.allSatisfy({ store.apps.o($0).b("auto_open") && store.records.o($0).s("phase") == "active" }) else { return nil }
-        let tokens = try keys.map { try system.diskInfo(store.apps.o($0).s("mount_point")).s("DeviceIdentifier") }.sorted()
+        let tokens = try keys.map { try system.mountedDeviceIdentifier(store.apps.o($0).s("mount_point")) }.sorted()
         return bootID + ":" + tokens.joined(separator: ":")
     }
     func automaticOpenNeeded(_ id: String, keys: [String], store: NativeStore) throws -> Bool {
@@ -144,23 +150,27 @@ extension NativeService {
             let deadline = Date().addingTimeInterval(120)
             do {
                 while true {
-                    try task.check()
-                    if !(try NativeStore(root)).config.b("automatic_mount", true) { task.merge(["disabled": true]); task.finish(Object()); return }
-                    var result: Object = [:]
-                    if let appIDs {
-                        for id in appIDs.sorted() { result.merge(try mountApplications(task: task, requested: id, automatic: true)) { _, new in new } }
-                    } else { result = try mountApplications(task: task, requested: "", automatic: true) }
-                    let pending = result.values.compactMap { $0 as? Object }.filter { (!$0.b("ok") && $0.b("retryable")) || $0.b("launch_pending") }
-                    task.merge(["results": result])
-                    if pending.isEmpty || (Date() >= deadline && !pending.allSatisfy({ $0.s("reason") == "busy" })) {
-                        if result.values.compactMap({ $0 as? Object }).contains(where: { !$0.b("ok") }) {
-                            throw DBError(result.values.compactMap { $0 as? Object }.filter { !$0.b("ok") }.map { $0.s("message") }.joined(separator: "；"))
+                    let finished: Bool = try autoreleasepool {
+                        try task.check()
+                        if !(try NativeStore(root)).config.b("automatic_mount", true) { task.merge(["disabled": true]); task.finish(Object()); return true }
+                        var result: Object = [:]
+                        if let appIDs {
+                            for id in appIDs.sorted() { result.merge(try mountApplications(task: task, requested: id, automatic: true)) { _, new in new } }
+                        } else { result = try mountApplications(task: task, requested: "", automatic: true) }
+                        let pending = result.values.compactMap { $0 as? Object }.filter { (!$0.b("ok") && $0.b("retryable")) || $0.b("launch_pending") }
+                        task.merge(["results": result])
+                        if pending.isEmpty || (Date() >= deadline && !pending.allSatisfy({ $0.s("reason") == "busy" })) {
+                            if result.values.compactMap({ $0 as? Object }).contains(where: { !$0.b("ok") }) {
+                                throw DBError(result.values.compactMap { $0 as? Object }.filter { !$0.b("ok") }.map { $0.s("message") }.joined(separator: "；"))
+                            }
+                            task.finish(result); return true
                         }
-                        task.finish(result); return
+                        let messages = Set(pending.map { $0.b("launch_pending") ? $0.s("launch_note") : $0.s("message") }).sorted()
+                        task.merge(["label": pending.allSatisfy { $0.b("launch_pending") } ? "等待自动打开" : "等待挂载条件"])
+                        task.waiting(messages.joined(separator: "；"))
+                        return false
                     }
-                    let messages = Set(pending.map { $0.b("launch_pending") ? $0.s("launch_note") : $0.s("message") }).sorted()
-                    task.merge(["label": pending.allSatisfy { $0.b("launch_pending") } ? "等待自动打开" : "等待挂载条件"])
-                    task.waiting(messages.joined(separator: "；"))
+                    if finished { return }
                     Thread.sleep(forTimeInterval: 2)
                 }
             } catch { task.fail(error) }
@@ -175,24 +185,22 @@ extension NativeService {
         var record = archived ? item.o("record") : store.records.o(copyID)
         guard record.s("phase") == "rolled_back", !record.b("retained_image_deleted"), !app.isEmpty,
               values.s("phrase") == deletionConfirmation else { throw DBError("保留副本状态或确认短语不符合清理条件。") }
-        let engine = NativeEngine(store, system: system, task: task), path = try engine.imageFor(app)
+        let engine = NativeEngine(store, system: system, task: task), path = try engine.imageFor(app, record: record)
         for key in store.apps.keys where ["active", "active_unconfirmed", "restoring"].contains(store.records.o(key).s("phase")) {
             let current = store.apps.o(key)
             guard !(current.s("volume_uuid").lowercased() == app.s("volume_uuid").lowercased() && current.s("folder") == app.s("folder")) else { throw DBError("该副本仍是当前工作数据，不能清理。") }
         }
         func attachedElsewhere() throws -> Bool {
-            try system.plist("/usr/bin/hdiutil", ["info", "-plist"]).list("images").contains {
-                normalized($0.s("image-path")) == path && $0.list("system-entities").contains { !$0.s("mount-point").isEmpty }
-            }
+            try system.attachedImageMap().values.contains(normalized(path))
         }
-        guard isDirectory(path), try !attachedElsewhere() else { throw DBError("副本不存在或仍被挂载，未清理。") }
+        guard isDiskImagePath(path), try !attachedElsewhere() else { throw DBError("副本不存在或仍被挂载，未清理。") }
         let check = engine.manifest(record, "retained-check-" + UUID().uuidString).path
         try privateDirectory(URL(fileURLWithPath: check))
         do {
             try task.begin("只读核对保留副本身份")
             try system.attach(path, check, task: task, readOnly: true)
             try engine.owned(record, at: check)
-            guard try system.diskInfo(check).s("VolumeUUID") == record.s("image_volume_uuid") else { throw DBError("保留副本的 UUID 不匹配。") }
+            guard try system.mountedVolumeUUID(check).lowercased() == record.s("image_volume_uuid").lowercased() else { throw DBError("保留副本的 UUID 不匹配。") }
             try system.detach(check)
         } catch { if mounted(check) { try? system.detach(check) }; throw error }
         guard !mounted(check), try !attachedElsewhere() else { throw DBError("副本仍在使用，未清理。") }

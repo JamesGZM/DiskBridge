@@ -21,13 +21,20 @@ extension NativeService {
         if keys.isEmpty { paths = system.dataCandidates(app).filter { !$0.b("shared") }.map { $0.s("path") } }
         else {
             if location == "external" {
-                let engine = NativeEngine(store, system: system)
-                for key in keys { guard try engine.isMounted(key) else { throw DBError("请连接目标硬盘并挂载后读取数据大小。", "disk_not_ready") } }
+                try system.withProbeBatch {
+                    let engine = NativeEngine(store, system: system)
+                    for key in keys { guard try engine.isMounted(key) else { throw DBError("请连接目标硬盘并挂载后读取数据大小。", "disk_not_ready") } }
+                }
             }
             paths = keys.map { store.apps.o($0).s("mount_point") }
         }
         if paths.isEmpty {
             let row: Object = ["status": "not_found", "location": location, "measured_ns": stamp(), "note": "未发现可迁移的数据目录，不代表此应用没有数据。可在迁移流程中手动添加目录。"]
+            try saveMeasurement(id, row: row); return row
+        }
+        if location == "external", let used = system.mountedVolumeBytes(paths) {
+            let row: Object = ["bytes": used, "status": "ready", "location": location, "measured_ns": stamp(),
+                               "note": "已挂载外置卷的实时空间占用（直接读取卷元数据，不扫描目录内容）。"]
             try saveMeasurement(id, row: row); return row
         }
         try saveMeasurement(id, row: ["status": "reading", "location": location, "note": "后台读取中，不包含应用本体。"])
@@ -65,11 +72,18 @@ extension NativeService {
                 try system.checkAuthorization(NativeStore(root))
                 try task.begin("后台读取应用数据大小")
                 for (index, app) in pending.enumerated() {
-                    try task.check(); let id = app.s("id")
-                    task.identify(id, app.s("name")); task.merge(["path_index": index + 1, "path_total": pending.count])
-                    do { _ = try measureApplication(id, app: app, task: task) }
-                    catch let error as DBError where error.reason == "stopped" { throw error }
-                    catch { task.merge(["note": app.s("name") + "：" + error.localizedDescription]) }
+                    try autoreleasepool {
+                        while stateLock.locked({ activeWriteCount > 0 }) {
+                            try task.check()
+                            Thread.sleep(forTimeInterval: 0.3)
+                        }
+                        try task.check(); let id = app.s("id")
+                        if stateLock.locked({ mutatingAppIDs.contains(id) }) { return }
+                        task.identify(id, app.s("name")); task.merge(["path_index": index + 1, "path_total": pending.count])
+                        do { _ = try measureApplication(id, app: app, task: task) }
+                        catch let error as DBError where error.reason == "stopped" { throw error }
+                        catch { task.merge(["note": app.s("name") + "：" + error.localizedDescription]) }
+                    }
                 }
                 task.finish(["count": pending.count])
             } catch { task.fail(error) }

@@ -17,7 +17,7 @@ DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启�
 
 界面在私有运行目录提交 JSON 请求，后台保存阶段、进度与结果。后台有独立实例锁；数据操作使用根目录的 `flock`，避免后台与手动任务同时切换数据。等待硬盘或应用退出时不会一直占用根操作锁。
 
-需要改变目录或配置的任务在串行写队列执行；只读查询使用独立读取队列。自动挂载按应用短时持锁，部分应用失败时保留各项结果。
+需要改变目录或配置的任务在串行写队列执行；只读查询使用独立读取队列，并在单次概览中批量复用挂载快照，避免按应用重复探测。外置挂载卷的容量直接通过文件系统元数据读取，本地未迁移目录的大小扫描仅由用户显式触发且在写任务期间自动让行。自动挂载由 DiskArbitration 事件触发并按应用短时持锁，部分应用失败时保留各项结果。
 
 ## 迁移顺序
 
@@ -32,7 +32,7 @@ DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启�
 
 ## 系统集成
 
-使用系统自带的 `diskutil`、`hdiutil`、`ditto`、`launchctl` 等工具，并以独立参数调用，避免将路径交给 shell 解释。新版系统可使用 `diskutil image attach`，旧系统保留 `hdiutil` 兼容路径。
+使用系统自带的 `diskutil`、`hdiutil`、`ditto`、`launchctl` 等工具，并以独立参数调用，避免将路径交给 shell 解释。新版系统优先创建单文件 ASIF 稀疏镜像并通过 `diskutil image attach --mountOptions noatime` 挂载与 `diskutil eject` 卸载；旧系统兼容 64 MB band 的 `SPARSEBUNDLE` 与 `hdiutil` 路径，同时自动识别已有 `Data.asif` 与 `Data.sparsebundle` 镜像。
 
 登录任务标签保留早期版本的 `com.local.appdatamount` 名称以兼容已有安装。任务是否属于当前数据根目录必须通过元信息检查，不能覆盖其他实例的登录项。
 

@@ -42,6 +42,27 @@ func applicationMetadata(_ path: String) -> Object? {
             "catalog_signature": fingerprint ?? "", "system": system, "own": own]
 }
 
+func isTinyCandidateDirectory(_ path: String, byteThreshold: Int64 = 1_048_576, fileThreshold: Int = 50, entryThreshold: Int = 200) -> Bool {
+    guard let enumerator = nativeFM.enumerator(
+        at: URL(fileURLWithPath: path),
+        includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]
+    ) else { return false }
+    var totalBytes: Int64 = 0
+    var fileCount = 0
+    var visited = 0
+    for case let url as URL in enumerator {
+        visited += 1
+        if visited >= entryThreshold { return false }
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+        if values.isRegularFile == true {
+            fileCount += 1
+            totalBytes += Int64(values.fileSize ?? 0)
+            if totalBytes >= byteThreshold || fileCount >= fileThreshold { return false }
+        }
+    }
+    return true
+}
+
 func candidatesFor(_ app: Object, system: NativeSystem = NativeSystem(), homeRoot: String? = nil) -> [Object] {
     let home = homeRoot ?? nativeFM.homeDirectoryForCurrentUser.path
     var paths: [(String, String, Bool)] = []
@@ -83,20 +104,19 @@ func candidatesFor(_ app: Object, system: NativeSystem = NativeSystem(), homeRoo
             }
         }
     }
-    if let result = try? system.command("/usr/bin/codesign", ["-d", "--entitlements", ":-", app.s("app_path")], timeout: 10),
-       let entitlements = (try? PropertyListSerialization.propertyList(from: result.data, format: nil)) as? Object {
-        for group in entitlements["com.apple.security.application-groups"] as? [String] ?? [] where !group.contains("/") && group != ".." {
-            let base = home + "/Library/Group Containers/" + group
-            for child in (try? nativeFM.contentsOfDirectory(atPath: base)) ?? [] where !child.hasPrefix(".") && !["Library", "Caches", "Logs"].contains(child) {
-                paths.append((base + "/" + child, "应用声明的共享容器，可能由多个应用共用", true))
-            }
+    for group in system.applicationGroups(for: app.s("app_path"), signature: app.s("catalog_signature")) {
+        let base = home + "/Library/Group Containers/" + group
+        for child in (try? nativeFM.contentsOfDirectory(atPath: base)) ?? [] where !child.hasPrefix(".") && !["Library", "Caches", "Logs"].contains(child) {
+            paths.append((base + "/" + child, "应用声明的共享容器，可能由多个应用共用", true))
         }
     }
     var seen = Set<String>()
     return paths.sorted { $0.0.count < $1.0.count }.compactMap { path, label, shared in
         guard !seen.contains(path), isDirectory(path), !isLink(path) else { return nil }
         if seen.contains(where: { path.hasPrefix($0 + "/") }) { return nil }
-        seen.insert(path); return ["path": path, "label": label, "shared": shared, "recommended": !shared]
+        seen.insert(path)
+        let tiny = !shared && isTinyCandidateDirectory(path)
+        return ["path": path, "label": label, "shared": shared, "tiny": tiny, "recommended": !shared && !tiny]
     }
 }
 
