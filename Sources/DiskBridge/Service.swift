@@ -81,7 +81,7 @@ final class NativeService {
         for key in store.apps.keys { grouped[groupID(key, app: store.apps.o(key)), default: []].append(key) }
         var result: [Object] = []
         let sizes = (try? readObject(runtime.appendingPathComponent("sizes.json"), fallback: [:])) ?? [:]
-        system.withProbeBatch {
+        return try system.withProbeBatch {
         for (id, keys) in grouped {
             let base = store.apps.o(keys.sorted()[0]), recordRows = keys.map { store.records.o($0) }
             var app = appsByBundle.removeValue(forKey: base.s("bundle_id")) ?? base
@@ -155,7 +155,7 @@ final class NativeService {
             app["can_delete_original"] = (allActive || allRestored) && paths.contains { $0.b("original_retained") }
             result.append(app)
         }
-        }
+        let retained = try retainedCopies(store)
         if includeCatalog {
             for var app in appsByBundle.values {
                 app["migration_state"] = "unmigrated"; app["data_location"] = "internal"; app["managed"] = false
@@ -163,10 +163,10 @@ final class NativeService {
                 app["bytes"] = measured.n("version") == 2 && measured.s("location") == "internal" ? measured["bytes"] ?? NSNull() : NSNull(); result.append(app)
             }
         }
-        let retained = try retainedCopies(store)
         return ["apps": result.sorted { $0.s("name").localizedStandardCompare($1.s("name")) == .orderedAscending },
                 "automatic": store.config.b("automatic_mount", true), "preferences": preferences(store), "root": root.path,
                 "retained_copies": retained, "archived_backups": archivedBackups(store), "native": true, "requires_authorization": result.contains { $0.list("paths").contains { $0.s("reason") == "authorization" } }]
+        }
     }
     func archivedBackups(_ store: NativeStore) -> [Object] {
         store.state.o("archives").compactMap { id, value in
@@ -296,24 +296,43 @@ final class NativeService {
         return ["app_id": id, "phase": "rolled_back"]
     }
     func retainedCopies(_ store: NativeStore) throws -> [Object] {
-        var values: [Object] = []
-        for key in store.apps.keys {
-            let record = store.records.o(key)
-            if record.s("phase") == "rolled_back" && !record.b("retained_image_deleted") {
-                let app = store.apps.o(key)
+        let activeLocations = Set(store.apps.keys.compactMap { key -> String? in
+            guard ["active", "active_unconfirmed", "restoring"].contains(store.records.o(key).s("phase")) else { return nil }
+            let app = store.apps.o(key)
+            guard let folder = try? relativeFolder(app.s("folder")) else { return nil }
+            return app.s("volume_uuid").lowercased() + ":" + folder
+        })
+        let engine = NativeEngine(store, system: system)
+        func isLiveRetained(_ app: Object, record: Object) -> Bool {
+            guard record.s("phase") == "rolled_back", !record.b("retained_image_deleted") else { return false }
+            guard let folder = try? relativeFolder(app.s("folder")) else { return false }
+            let locationKey = app.s("volume_uuid").lowercased() + ":" + folder
+            if activeLocations.contains(locationKey) { return false }
+            if let paths = try? engine.imageCandidatesFor(app) {
+                return isDiskImagePath(paths.asif) || isDiskImagePath(paths.sparsebundle)
+            }
+            return true
+        }
+        return system.withProbeBatch {
+            var values: [Object] = []
+            for key in store.apps.keys.sorted() {
+                let app = store.apps.o(key), record = store.records.o(key)
+                guard isLiveRetained(app, record: record) else { continue }
                 values.append(["id": key, "app_id": groupID(key, app: app), "name": app.s("name"), "app_path": app.s("app_path"), "folder": app.s("folder"),
                                "volume_uuid": app.s("volume_uuid"), "volume_name": app.s("volume_name", "外置硬盘"),
                                "bytes": record.o("verification").n("bytes"), "archived": false])
             }
+            let archives = store.state.o("archives")
+            for id in archives.keys.sorted() {
+                let value = archives.o(id)
+                let app = value.o("app"), record = value.o("record")
+                guard isLiveRetained(app, record: record) else { continue }
+                values.append(["id": id, "app_id": value.s("app_id"), "name": app.s("name"), "app_path": app.s("app_path"), "folder": app.s("folder"),
+                               "volume_uuid": app.s("volume_uuid"), "volume_name": app.s("volume_name", "外置硬盘"),
+                               "bytes": record.o("verification").n("bytes"), "archived": true])
+            }
+            return values
         }
-        for (id, value) in store.state.o("archives") {
-            guard let value = value as? Object, !value.o("record").b("retained_image_deleted") else { continue }
-            let app = value.o("app")
-            values.append(["id": id, "app_id": value.s("app_id"), "name": app.s("name"), "app_path": app.s("app_path"), "folder": app.s("folder"),
-                           "volume_uuid": app.s("volume_uuid"), "volume_name": app.s("volume_name", "外置硬盘"),
-                           "bytes": value.o("record").o("verification").n("bytes"), "archived": true])
-        }
-        return values
     }
     func execute(_ action: String, values: Object, task: NativeTask) throws -> Any {
         switch action {

@@ -185,11 +185,21 @@ extension NativeService {
         var record = archived ? item.o("record") : store.records.o(copyID)
         guard record.s("phase") == "rolled_back", !record.b("retained_image_deleted"), !app.isEmpty,
               values.s("phrase") == deletionConfirmation else { throw DBError("保留副本状态或确认短语不符合清理条件。") }
-        let engine = NativeEngine(store, system: system, task: task), path = try engine.imageFor(app, record: record)
+        let engine = NativeEngine(store, system: system, task: task)
+        let folder = try relativeFolder(app.s("folder"))
         for key in store.apps.keys where ["active", "active_unconfirmed", "restoring"].contains(store.records.o(key).s("phase")) {
             let current = store.apps.o(key)
-            guard !(current.s("volume_uuid").lowercased() == app.s("volume_uuid").lowercased() && current.s("folder") == app.s("folder")) else { throw DBError("该副本仍是当前工作数据，不能清理。") }
+            let currentFolder = (try? relativeFolder(current.s("folder"))) ?? current.s("folder")
+            guard !(current.s("volume_uuid").lowercased() == app.s("volume_uuid").lowercased() && currentFolder == folder) else { throw DBError("该副本仍是当前工作数据，不能清理。") }
         }
+        let paths = try engine.imageCandidatesFor(app)
+        if !exists(paths.asif) && !exists(paths.sparsebundle) {
+            record["retained_image_deleted"] = true
+            if archived { var value = item; value["record"] = record; archives[copyID] = value; store.state["archives"] = archives; try store.save() }
+            else { try store.updateRecord(copyID, record) }
+            return ["copy_id": copyID, "already_missing": true]
+        }
+        let path = try engine.imageFor(app, record: record)
         func attachedElsewhere() throws -> Bool {
             try system.attachedImageMap().values.contains(normalized(path))
         }

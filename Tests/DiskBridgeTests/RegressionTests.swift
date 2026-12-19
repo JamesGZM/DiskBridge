@@ -861,4 +861,70 @@ final class RegressionTests: XCTestCase {
         model.selectTask("task-a")
         XCTAssertEqual(model.taskDetail.s("id"), "task-a")
     }
+
+    func testRetainedCopiesExcludesSupersededActiveFoldersAndMissingConnectedImages() throws {
+        final class ConnectedDriveSystem: NativeSystem {
+            let drivePath: String
+            init(_ drivePath: String) { self.drivePath = drivePath }
+            override func volume(_ uuid: String) throws -> Object {
+                guard uuid.lowercased() == "disk-online" else { throw DBError("offline", "disk_not_ready") }
+                return ["uuid": uuid, "path": drivePath, "name": "OnlineSSD", "free": Int64(10_000_000_000), "capacity": Int64(20_000_000_000), "filesystem": "APFS"]
+            }
+        }
+        let base = nativeFM.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? nativeFM.removeItem(at: base) }
+        let drive = base.appendingPathComponent("drive")
+        let activeFolder = drive.appendingPathComponent("Cache/Chat/Main")
+        let realRetainedFolder = drive.appendingPathComponent("Cache/Chat/OldRound")
+        try privateDirectory(activeFolder)
+        try privateDirectory(realRetainedFolder)
+        try Data("active-asif".utf8).write(to: activeFolder.appendingPathComponent("Data.asif"))
+        try Data("retained-asif".utf8).write(to: realRetainedFolder.appendingPathComponent("Data.asif"))
+
+        let store = try NativeStore(base.appendingPathComponent("meta"))
+        store.apps = [
+            "chat_active": ["name": "Chat", "bundle_id": "org.fixture.chat", "app_path": "/Applications/Chat.app",
+                            "mount_point": base.appendingPathComponent("mnt/chat").path, "volume_uuid": "DISK-ONLINE",
+                            "volume_name": "OnlineSSD", "folder": "Cache/Chat/Main", "capacity_gib": 128, "enabled": true]
+        ]
+        store.records = [
+            "chat_active": ["id": "rec-active", "phase": "active", "source": base.appendingPathComponent("mnt/chat").path]
+        ]
+        store.state["archives"] = [
+            "arch-superseded": [
+                "app_id": "chat",
+                "app": ["name": "Chat", "volume_uuid": "DISK-ONLINE", "volume_name": "OnlineSSD", "folder": "Cache/Chat/Main"],
+                "record": ["id": "arch-superseded", "phase": "rolled_back", "verification": ["bytes": Int64(1000)]]
+            ],
+            "arch-missing": [
+                "app_id": "chat",
+                "app": ["name": "Chat Missing", "volume_uuid": "DISK-ONLINE", "volume_name": "OnlineSSD", "folder": "Cache/Chat/GoneFolder"],
+                "record": ["id": "arch-missing", "phase": "rolled_back", "verification": ["bytes": Int64(500)]]
+            ],
+            "arch-live": [
+                "app_id": "chat",
+                "app": ["name": "Chat Old", "volume_uuid": "DISK-ONLINE", "volume_name": "OnlineSSD", "folder": "Cache/Chat/OldRound"],
+                "record": ["id": "arch-live", "phase": "rolled_back", "verification": ["bytes": Int64(2000)]]
+            ],
+            "arch-offline": [
+                "app_id": "chat",
+                "app": ["name": "Chat Offline", "volume_uuid": "DISK-OFFLINE", "volume_name": "OfflineSSD", "folder": "Cache/Chat/OfflineRound"],
+                "record": ["id": "arch-offline", "phase": "rolled_back", "verification": ["bytes": Int64(3000)]]
+            ]
+        ]
+        try store.save()
+
+        let service = try NativeService(root: store.root, runtime: base.appendingPathComponent("runtime"), system: ConnectedDriveSystem(drive.path))
+        let copies = try service.retainedCopies(try NativeStore(store.root))
+        XCTAssertEqual(Set(copies.map { $0.s("id") }), ["arch-live", "arch-offline"])
+
+        // Superseded archive still refuses deleteRetained so active working data can never be touched.
+        XCTAssertThrowsError(try service.deleteRetained(["copy_id": "arch-superseded", "archived": true, "phrase": deletionConfirmation], task: NativeTask("delete")))
+        XCTAssertTrue(exists(activeFolder.appendingPathComponent("Data.asif").path))
+
+        // Already-missing image on a connected drive reconciles cleanly without error.
+        let reconciled = try service.deleteRetained(["copy_id": "arch-missing", "archived": true, "phrase": deletionConfirmation], task: NativeTask("delete"))
+        XCTAssertEqual(reconciled.b("already_missing"), true)
+        XCTAssertTrue(try NativeStore(store.root).state.o("archives").o("arch-missing").o("record").b("retained_image_deleted"))
+    }
 }
