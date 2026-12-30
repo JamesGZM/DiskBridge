@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a focused improvement or workflow enhancement for DiskBridge.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        DiskBridge is a macOS-native Swift/SwiftUI app with zero third-party dependencies. Please describe the underlying user problem clearly.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow need
+      description: What real problem are you running into today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should DiskBridge handle this safely without weakening data protection guarantees?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or context
+      description: Optional workarounds, edge cases, or constraints.

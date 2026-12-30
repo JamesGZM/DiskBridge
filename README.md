@@ -1,188 +1,197 @@
-# 盘桥 · DiskBridge
+<div align="center">
 
-把应用数据放到外置硬盘，让内置硬盘腾出空间。
+<img src="docs/images/app-icon.png" width="84" alt="DiskBridge icon">
 
-盘桥是一款 **仅面向 macOS 的原生应用**，使用 Swift、SwiftUI 和 AppKit 实现管理窗口、菜单栏及后台任务。通过 APFS 稀疏镜像将外置数据挂载到应用原来的数据目录，应用本体仍留在本机。
+# DiskBridge · 盘桥
 
-**MIT 开源 · Apple Silicon / macOS 14+ · 无 Python 后台 · 无第三方运行时依赖**
+### Offload bulky macOS app data to external storage, without moving your apps.
 
-## 下载
+DiskBridge is a **macOS-native app** built with Swift, SwiftUI, and AppKit. It mounts APFS sparse disk images from your external drive back into each app's original data directory, reclaiming internal SSD space while applications stay right where they belong.
 
-在 [GitHub Releases](https://github.com/JamesGZM/DiskBridge/releases/latest) 下载 ARM64 DMG 和对应的 SHA-256 校验文件。当前仅支持 M 系列芯片，不提供 Intel 安装包。
+<p align="center">
+  <a href="https://github.com/JamesGZM/DiskBridge/actions/workflows/macos.yml"><img src="https://img.shields.io/github/actions/workflow/status/JamesGZM/DiskBridge/macos.yml?branch=main&amp;style=flat-square&amp;label=build" height="24" alt="Build status"></a>
+  <a href="https://github.com/JamesGZM/DiskBridge/releases/latest"><img src="https://img.shields.io/github/v/release/JamesGZM/DiskBridge?style=flat-square&amp;label=release&amp;color=2E7CF6" height="24" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/JamesGZM/DiskBridge?style=flat-square&amp;color=64748B" height="24" alt="License"></a>
+</p>
 
-公开 DMG 不使用证书签名，也不做 Apple 公证；应用保留 M 芯片运行所需的无身份 ad-hoc 签名。macOS 可能提示无法验证开发者，请先确认下载来源和校验和，再按系统的应用打开提示自行操作。应用不使用个人证书，也不附带任何用户数据。
+<p align="center">
+  <a href="#download"><img src="https://img.shields.io/badge/macOS-14%2B%20%7C%20Apple%20Silicon-007AFF?style=flat-square" height="24" alt="macOS 14+ Apple Silicon"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/Swift-Native%20%7C%20Zero%20Dependencies-F05138?style=flat-square" height="24" alt="Swift native, zero third-party dependencies"></a>
+</p>
 
-[Apple 关于 Apple Silicon 可执行文件签名的说明](https://developer.apple.com/documentation/macos-release-notes/macos-big-sur-11_0_1-universal-apps-release-notes)。
+**[Download](https://github.com/JamesGZM/DiskBridge/releases/latest)** · [Getting started](#getting-started) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
 
-## 功能
+**English** · [简体中文](docs/readme/README.zh-CN.md)
 
-| 模块 | 功能 |
+</div>
+
+<p align="center">
+  <img src="docs/images/hero.png" width="100%" alt="DiskBridge desktop preview — Managed Apps workbench">
+</p>
+
+<p align="center"><sub>Real native SwiftUI interface rendered with built-in illustrative preview data (<code>--preview</code>). App UI is currently localized in Simplified Chinese.</sub></p>
+
+## At a glance
+
+| Verified migration | Event-driven mounting | Native & lightweight |
+| --- | --- | --- |
+| Copies data into APFS sparse images and verifies file inventories with SHA-256 before switching paths. Originals stay intact until you confirm cleanup. | Listens to DiskArbitration drive reconnects to auto-mount accepted apps—no polling loops, no background spin, and one-click safe unmount before ejecting. | Single Swift/SwiftUI binary with zero third-party dependencies, no Python runtime, no network listeners, and no telemetry. |
+
+ASIF single-file sparse images (macOS 26+) with 64 MB band `SPARSEBUNDLE` fallback · `noatime` & `.metadata_never_index` · Interactive `--preview` mode
+
+## Download
+
+Download the latest Apple Silicon installer and checksum from [GitHub Releases](https://github.com/JamesGZM/DiskBridge/releases/latest).
+
+| Platform | Architecture | Installer | Checksum |
+| --- | --- | --- | --- |
+| macOS 14+ | Apple Silicon (ARM64) | `DiskBridge-<version>-macos-arm64.dmg` | `DiskBridge-<version>-macos-arm64.dmg.sha256` |
+| macOS | Intel (x64) | Not supported | — |
+
+Quit any running copy of DiskBridge before updating, verify integrity with `shasum -a 256 -c`, open the DMG, and drag **盘桥.app** into **Applications**.
+
+> [!WARNING]
+> **Unsigned DMG & ad-hoc signing**: Public GitHub Releases use an unsigned DMG and identity-free ad-hoc code signing required for Apple Silicon execution—no developer certificate or Apple notarization is attached. macOS Gatekeeper may warn that the developer cannot be verified; confirm the download source and SHA-256 checksum first, then follow macOS prompts to open it. Because ad-hoc signatures can change across releases, macOS may ask you to re-grant **Full Disk Access** after upgrading. For persistent permissions on your own machine, see [Local stable signing](#local-stable-signing).
+
+## Getting started
+
+1. Launch **盘桥.app**. On startup, the background agent verifies permissions and displays guided instructions if **Full Disk Access** is missing.
+2. Enable **Full Disk Access** for **盘桥.app** in System Settings and choose **Quit & Reopen** when macOS prompts. You can also re-check status anytime in **Settings (`⌘,`)**.
+3. Completely quit the target app (including any secondary account windows), open **All Apps**, and choose the data directories, external drive, and target folder (defaults to `Cache/<AppName>`).
+4. Review the migration preview and start. Multi-directory migrations copy and SHA-256 verify every selected folder before switching paths.
+5. Open the migrated app to verify history, attachments, and search. Once verified, mark it **Accepted** in **Managed Apps** and enable **Auto-Mount**.
+6. Reclaiming internal SSD space is a separate, explicit step: run **Clean Original Backup** in **Managed Apps** or **Space & Backups** and type the confirmation phrase.
+
+Before unplugging an external drive, quit affected apps, run **Safe Unmount** (per app, per drive in **Storage Devices**, or **Unmount All** from the menu bar), and then eject the drive in Finder.
+
+## The desktop app
+
+| Managed apps | External storage |
 | --- | --- |
-| 已外置应用 | 集中管理已外置、待验收与中断待恢复应用；提供验收、挂载与安全卸载、自动挂载、挂载就绪后打开、还原及内置原件清理 |
-| 全部应用 | 显示图标、迁移状态、数据大小、安装时间及当前位置；支持名称片段、缩写和拼音模糊搜索，按名称、大小或安装时间排序，按需在后台统计未迁移应用大小 |
-| 存储设备 | 异步读取外置盘容量、可用空间、连接状态与安全弹出状态，只统计当前关联应用；支持按盘一键批量安全卸载 |
-| 空间与备份 | 展示外置与备份空间分布，集中管理内置原件备份、历史原件备份和外置保留副本；目标盘已连接时自动过滤失效或已被新迁移接管的副本，离线盘记录保持保留 |
-| 后台任务 | 异步执行、真实字节进度、速度、等待原因、安全停止、失败恢复，非任务页底部提供常驻活动条；已结束记录支持单条和批量清理 |
+| ![Managed apps](docs/images/app-managed.png) | ![External storage](docs/images/app-storage.png) |
 
-菜单栏使用图标表示执行中、等待、就绪与异常，支持查看各应用状态、挂载全部应用及安全卸载全部应用；详细阶段在菜单和后台任务页查看。设置窗口可通过 `⌘,` 打开。
+<details>
+<summary>More screenshots</summary>
 
-应用列表优先展示缓存并实时核验挂载状态，不等待全盘目录扫描。已挂载的外置应用直接通过 APFS 卷元数据读取实时占用；未迁移应用的数据大小由用户按需点击“统计大小”在后台逐项统计（写任务期间自动让行）。大小指可迁移数据目录占用，不含应用本体、未选共享目录和原件备份；未读到的值保持未知，不显示为 0。默认按名称排列，大小按大到小、安装时间按最近优先，未知值排在末尾。安装时间优先取系统记录的添加到目录时间，否则显示应用目录创建时间。
+| App catalog | Space & backups |
+| --- | --- |
+| ![App catalog](docs/images/app-catalog.png) | ![Space & backups](docs/images/app-space.png) |
+| **Background tasks** | |
+| ![Background tasks](docs/images/app-tasks.png) | |
 
-数据目录按应用标识、容器、Application Support、文稿和应用声明的共享容器发现，不依赖特定应用的白名单。可以手动补充多个目录；共享目录需要单独确认，小于 1 MB 且文件数较少的微小目录默认不勾选。默认目标为外置盘内的 `Cache/应用名称`，可在设置或迁移弹窗中修改。
+</details>
 
-系统支持 `ASIF` 时新建镜像默认采用单文件 `Data.asif`，旧系统自动回退为 64 MB band 的 `Data.sparsebundle`，两类已有镜像均可自动识别。读写挂载支持时默认启用 `noatime` 并在卷根目录写入 `.metadata_never_index` 以抑制 Spotlight 索引，安全卸载统一使用 `diskutil eject`。
+### Views & menu bar
 
-应用目录和首屏列表分别持久缓存到本地运行目录的 `catalog.json`、`app-list.json`。重启先显示缓存，再在后台核对目录与 Info.plist 的变化，未变化的应用复用原结果；周期性核对新目录，手动刷新可强制重新扫描。大小和安装时间一起保留，但“挂载就绪”不会直接沿用缓存，必须实时核验。系统容器的 `Data/SystemData` 不参与发现，后台也拒绝迁移该目录及其子目录。
+| View | Purpose |
+| --- | --- |
+| **Managed Apps** (`已外置应用`) | Day-to-day workbench for active, pending-acceptance, and interrupted apps: accept, mount/unmount, toggle auto-mount or auto-open, restore back to internal storage, or clean original backups. |
+| **App Catalog** (`全部应用`) | Fuzzy search by name, initials, or Pinyin; sort by name, data size, or install date; trigger on-demand background size scans for unmigrated apps while external sizes read directly from APFS volume metadata. |
+| **Storage Devices** (`存储设备`) | Live capacity, free space, connection state, safe-eject indicator, associated apps, and per-drive batch safe unmount. |
+| **Space & Backups** (`空间与备份`) | Unified breakdown of offloaded data, reclaimable internal originals, and retained external copies after restores (automatically filtering superseded or missing copies when a drive is connected). |
+| **Background Tasks** (`后台任务`) | Real byte-level progress, throughput, wait reasons, safe checkpoint cancellation, failure recovery, history cleanup, and a docked activity bar when browsing other views. |
 
-## 从源码构建
+The menu bar icon reflects idle, busy, waiting, ready, and attention states, and provides one-click **Mount All** and **Safe Unmount All** actions.
 
-需要 macOS 14 或更新版本，以及带 Swift 5.9+ 和兼容 macOS SDK 的 Xcode 开发工具。本项目没有包依赖。
+## How it protects your data
+
+- **Verified cutover**: Copies into an external APFS sparse image, builds a file inventory, verifies SHA-256 checksums, confirms originals did not change during copy, and only then swaps paths.
+- **Strict drive & image identity**: Verifies external volume UUID, image volume UUID, and ownership markers so a same-named drive can never be substituted.
+- **Read-only mount guard**: When an external volume is unmounted, the original path holds an immutable empty guard directory to prevent apps from silently initializing an empty local database.
+- **Safe failure boundaries**: Never force-unmounts or overwrites unrelated local data; restoring copies the latest external data back first and retains the external copy as a backup until you explicitly remove it.
+- **Storage-friendly defaults**: Uses single-file `Data.asif` sparse images where supported (64 MB band `Data.sparsebundle` on older macOS), mounts read-write volumes with `noatime`, writes `.metadata_never_index` to suppress Spotlight indexing, unmounts via `diskutil eject`, excludes `Data/SystemData`, and leaves tiny directories (< 1 MB) unchecked by default.
+- **Non-blocking concurrency**: Read queries batch mount probes and run separately from serialized write mutations; on-demand size scans automatically yield whenever a migration or restore is active.
+
+> [!NOTE]
+> Generic directory discovery does not guarantee compatibility with every macOS app—sandbox rules, shared containers, helper daemons, or app upgrades can change data layouts. Always test first with recoverable data and inspect your app before removing original backups.
+
+## Local data layout
+
+Fresh installations store state under the current user's Application Support directory:
+
+```text
+~/Library/Application Support/DiskBridge/
+├── config.json       # App configuration and preferences
+├── state.json        # Migration records and mount metadata
+├── records/          # File inventories and SHA-256 manifests
+└── runtime/          # Task queues, live status, caches, and local logs
+```
+
+Existing installations continue reading their remembered data root across updates. You can also pass `--root` and `--runtime` explicitly when launching the binary.
+
+## Build from source
+
+Requires macOS 14+ on Apple Silicon and Xcode Command Line Tools (Swift 5.9+). The project has **zero third-party package dependencies**.
 
 ```sh
 swift test
 ./scripts/build-app.sh
 ```
 
-生成的应用位于 `dist/盘桥.app`。可以先将它放入 Applications，再从 Finder 打开。
+The built bundle is written to `dist/盘桥.app`.
 
-构建脚本默认使用本地临时签名，适合开发检查。**临时签名在重新构建后可能导致系统要求重新授权**。持续使用时，请显式指定自己的固定签名身份：
+### Zero-install interactive preview
 
-```sh
-DISKBRIDGE_SIGN_IDENTITY='YOUR_SIGNING_IDENTITY' ./scripts/build-app.sh
-```
-
-此变量只选择钥匙串中已有的证书；项目不会生成、保存或导出签名私钥。目前构建脚本只接受原生 ARM64 环境，并检查生成的可执行文件架构。
-
-需要同时保留公开未签名产物和本机稳定签名时，先按默认方式构建，再执行：
-
-```sh
-swift Tools/SignLocal.swift
-```
-
-脚本只签署 `.build/local-install/盘桥.app`，不修改 `dist/`，也不导出证书或私钥。钥匙串里存在多个开发者身份时，用 `DISKBRIDGE_LOCAL_SIGN_IDENTITY` 指定证书指纹。以后本机更新持续使用同一身份签署的副本；切回公开的 ad-hoc 版本仍可能需要重新授权。可传入一个旧版本 `.app` 路径，验证不同版本的签名身份是否一致。
-
-### 无安装交互预览
-
-如需在不安装、不触碰真实配置与登录项的前提下体验界面与弹窗流程，可直接运行模拟预览模式：
+Explore every screen and sheet using in-memory mock data without touching real configuration, LaunchAgents, or a running DiskBridge instance:
 
 ```sh
 swift run DiskBridge --preview
 ```
 
-预览模式完全运行在内存模拟数据与临时目录中，关闭窗口即退出并自动清理临时目录。
+### Local stable signing
 
-### 打包 DMG
+Default builds use ad-hoc signing (`-`), which changes code identity between builds. To keep **Full Disk Access** persistent across local rebuilds without modifying public release artifacts or exporting keys, sign a local copy using an existing certificate from your Keychain:
+
+```sh
+./scripts/build-app.sh
+swift Tools/SignLocal.swift
+```
+
+This signs only `.build/local-install/盘桥.app` (pass an existing `/Applications/盘桥.app` path to verify signing-identity continuity, or set `DISKBRIDGE_LOCAL_SIGN_IDENTITY`).
+
+### Packaging & automated releases
 
 ```sh
 ./scripts/package-dmg.sh
+./scripts/verify-release.sh
 ```
 
-安装镜像和 SHA-256 文件会生成到 `dist/`。镜像提供将应用拖入 Applications 的入口。
+The [Apple Silicon DMG workflow](.github/workflows/release.yml) runs `PrivacyCheck`, `swift test`, identity-free ARM64 build, DMG packaging, and `verify-release.sh` on GitHub's ARM64 macOS runner. Pushing a `v<version>` tag matching `VERSION` publishes the DMG and `.sha256` checksum automatically using [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-如需给自己的 DMG 签名，使用相同的 `DISKBRIDGE_SIGN_IDENTITY`。脚本不会自动提交 Apple 公证。公开发布工作流固定使用无身份签名，不读取个人证书。
-
-### Actions 自动打包与发布
-
-[Apple Silicon DMG 工作流](.github/workflows/release.yml) 在 GitHub 的 ARM64 macOS runner 上执行隐私检查、测试、构建、打包和镜像核验。
-
-- 在 Actions 中手动运行：生成可下载的 `DiskBridge-macos-arm64` artifact，不发布版本。
-- 修改 `VERSION` 和 `docs/RELEASE_NOTES.md` 后推送对应的 `v版本号` 标签：通过全部检查后自动发布 GitHub Release。
-- 产物只有未签名 DMG 和 SHA-256 文件；不上传证书、配置、日志或运行数据。
-
-例如发布新版本时：
-
-```sh
-git tag -a v<版本号> -m "盘桥 v<版本号>"
-git push origin v<版本号>
-```
-
-标签必须与 `VERSION` 一致。核验脚本会检查 ARM64、版本号、应用的 ad-hoc 签名、DMG 未签名状态、校验和和镜像实际内容，再允许上传。
-
-## 使用流程
-
-1. 打开盘桥。启动时会从后台检查权限；需要时显示引导，定位应用并打开系统设置。
-2. 为盘桥开启“完全磁盘访问权限”，按系统提示退出并重新打开。应用会自动复查；设置中也有“重新检查”入口。
-3. 完全退出准备迁移的应用及其其他账号窗口，选择具体的数据目录、目标硬盘和目录。
-4. 查看迁移预览，确认后开始。多个目录会先全部复制和校验，再切换到外置数据卷。
-5. 打开应用检查旧记录、附件和搜索，确认正常后完成验收并启用自动挂载。
-6. 如需释放内置空间，**单独执行“清理原件备份”**。迁移成功不代表原件已经删除。各类备份清理均输入“确认删除”后确认，弹窗会显示应用和清理范围。
-
-“挂载后自动打开”默认关闭。开启后每个挂载周期或开机只触发一次，主动退出应用后不会因健康检查而反复打开。
-
-还原会将外置卷的最新数据复制回内置盘，并保留外置副本。再次迁移使用新目录；历史副本的清理仍需要独立确认。
-
-## 数据保护与限制
-
-- 通过文件清单和 SHA-256 校验复制结果，校验通过后才切换原目录。
-- 按外置盘 UUID、镜像卷 UUID 和所有权标记核验，避免用同名磁盘代替目标盘。
-- 未挂载时原路径使用不可写的空保护目录，避免应用悄悄创建新的空数据库。
-- 挂载失败不会强行覆盖本地数据，不使用强制卸载。
-- 自动挂载在后台启动、通过 DiskArbitration 监听到目标硬盘重连或相关设置开启时检查；单应用设置只检查该应用，验收成功不会再发起一次挂载。无关磁盘或安装镜像变化不会触发挂载。
-- 已挂载且身份核验通过的应用直接显示就绪，不等待其他迁移释放操作锁。硬盘未就绪、应用仍运行时限时重试；其他迁移占锁时保持等待，支持安全停止。
-- 清理任务记录只移除任务列表与详情，保留迁移配置、数据、原件备份和恢复所需记录；进行中的任务不能直接清理。
-- 外置盘拔出前，先退出相关应用、安全卸载数据，再通过 Finder 推出硬盘。
-
-通用目录发现不等于所有应用都兼容。应用的沙盒、共享目录、辅助进程或升级后路径变化，仍可能需要人工判断迁移范围。首次尝试请使用可恢复的数据副本。系统容器根目录、应用本体及盘桥自己的运行目录不能作为迁移对象。
-
-稀疏镜像的逻辑容量不等于已经占用的物理空间。界面分别显示迁移数据量、原件备份和清理时实测释放空间；没有历史实测值时显示未知。
-
-## 本地数据位置
-
-新安装默认使用当前用户的：
-
-```text
-~/Library/Application Support/DiskBridge/
-├── config.json       # 应用配置
-├── state.json        # 迁移状态
-├── records/          # 目录清单与校验记录
-└── runtime/          # 任务、运行状态与本地日志
-```
-
-升级时会读取本机运行设置中记住的原数据目录，不将它写入源码或应用包。也可以通过 `--root` 和 `--runtime` 显式指定本地目录。不要用空配置覆盖现有迁移记录。
-
-后台与菜单栏由同一个原生可执行文件的不同模式承担，通过本地文件交换任务。关闭窗口后任务继续；退出盘桥时可选择保留后台或在安全检查点停止。
-
-## 测试
+## Testing
 
 ```sh
 swift test
 ```
 
-默认测试只创建临时应用和临时数据，覆盖原子写入、锁、复制校验、保护目录、确认门槛、自动打开去重、历史备份清理及数据路径兼容。
+The default suite uses isolated temporary fixtures and covers atomic JSON writes, locks, SHA-256 copy verification, immutable mount guards, confirmation gates, auto-open deduplication, retained-copy filtering, probe batching, and ASIF/`SPARSEBUNDLE` handling.
 
-真实外置盘集成测试需要显式指定一个用于测试的可写外置盘卷 UUID：
+Optional real external-drive integration tests require explicitly specifying a writable test volume UUID (creating isolated fixtures under `Cache/.DiskBridge-Tests-*` without touching existing data):
 
 ```sh
 DISKBRIDGE_TEST_VOLUME_UUID='YOUR_TEST_VOLUME_UUID' \
   swift test --filter RegressionTests.testNativeRegressionSuite
 ```
 
-若仅检查外置盘目标可写与空间校验，也可设置 `DISKBRIDGE_TEST_DESTINATION_UUID` 运行 `RegressionTests.testConnectedExternalDestination`。
+To run only the destination writability and space check on a connected drive, set `DISKBRIDGE_TEST_DESTINATION_UUID` and filter `RegressionTests.testConnectedExternalDestination`.
 
-集成测试只在所选盘的 `Cache/.DiskBridge-Tests-*` 下建立独立夹具，不格式化硬盘，也不使用已配置应用的数据。测试会实际创建、挂载和清理临时 APFS 镜像；默认 CI 不运行这一步。
+## Release notes
 
-目前尚未覆盖所有硬盘、应用或整机冷启动组合；自动挂载的实际开机时序仍需在目标机器验证。
+**v2.1.0** delivers the native macOS/iOS inset-grouped UI redesign across five workflow views, isolated `--preview` mode, single-file ASIF sparse images with `noatime` and `.metadata_never_index`, DiskArbitration event-driven mounting, batch safe unmount, background memory/FD leak fixes, and connected-drive retained copy reconciliation. See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## 项目结构
+## Privacy & security
 
-```text
-Package.swift
-Sources/DiskBridge/       # 原生应用、UI/ 模块化界面、挂载引擎和后台
-Tests/DiskBridgeTests/    # XCTest 与原生回归/集成夹具
-Tools/                    # 原创图标生成器、本机固定签名脚本、公开源码隐私检查
-scripts/                  # 构建、测试、DMG 打包与发布校验
-docs/                     # 架构、隐私说明与发布说明
-.github/workflows/        # macOS CI 与 Apple Silicon 发布工作流
-```
+DiskBridge has no analytics, no telemetry, and no network listeners. All scanning, hashing, mounting, and metadata storage happen strictly on your Mac. Notifications are off by default. See [SECURITY.md](SECURITY.md) and [docs/PRIVACY.md](docs/PRIVACY.md) before sharing diagnostics or reporting issues.
 
-设计与执行流程见 [架构说明](docs/ARCHITECTURE.md)。提交问题前请阅读 [贡献指南](CONTRIBUTING.md) 和 [隐私说明](docs/PRIVACY.md)。
+## Contributing & support
 
-## 隐私
+Bug reports, documentation improvements, real-world drive compatibility notes, and code contributions are welcome.
 
-应用不添加遥测、不监听网络，也不会上传应用数据。通知默认关闭，由用户自行开启。
+- Usage questions & troubleshooting: [SUPPORT.md](SUPPORT.md)
+- Contributing guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Architecture & internals: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Full documentation index: [docs/README.md](docs/README.md)
 
-仓库不包含真实配置、聊天文件、目录清单、设备 UUID、运行日志、证书或签名二进制。公开问题中也请不要粘贴未脱敏的日志和个人路径。
+## License
 
-## 协议
-
-使用 [MIT License](LICENSE)。
+DiskBridge is licensed under the [MIT License](LICENSE).

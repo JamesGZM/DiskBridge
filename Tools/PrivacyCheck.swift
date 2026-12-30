@@ -22,7 +22,9 @@ let rules: [(String, NSRegularExpression)] = try [
     ("personal signing identity", #"Apple Development:[ \t]+[^\s\"']+|Developer ID Application:[ \t]+[^\s\"']+"#)
 ].map { ($0.0, try NSRegularExpression(pattern: $0.1)) }
 let emails = try NSRegularExpression(pattern: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#)
-var findings = 0
+let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+let maxDocumentationImageBytes = 3 * 1024 * 1024
+var findings = 0, checkedText = 0, checkedImages = 0
 func report(_ path: String, _ line: Int, _ kind: String) {
     print("\(path):\(line): \(kind)"); findings += 1
 }
@@ -32,7 +34,16 @@ for path in files {
         report(path, 1, "local data or build artifact"); continue
     }
     let data = try Data(contentsOf: url)
+    if parts.count == 3 && parts[0] == "docs" && parts[1] == "images" && url.pathExtension.lowercased() == "png" {
+        if !data.starts(with: pngSignature) || data.count > maxDocumentationImageBytes {
+            report(path, 1, "invalid documentation image")
+        } else {
+            checkedImages += 1
+        }
+        continue
+    }
     guard let content = String(data: data, encoding: .utf8) else { report(path, 1, "unexpected binary file"); continue }
+    checkedText += 1
     for (index, line) in content.components(separatedBy: .newlines).enumerated() {
         let range = NSRange(line.startIndex..., in: line)
         for (kind, expression) in rules where expression.firstMatch(in: line, range: range) != nil { report(path, index + 1, kind) }
@@ -46,5 +57,5 @@ for path in files {
         }
     }
 }
-print("Checked \(files.count) project text files; \(findings) findings.")
+print("Checked \(checkedText) project text files and \(checkedImages) documentation images; \(findings) findings.")
 exit(findings == 0 ? 0 : 1)

@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible bug with DiskBridge.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. For security vulnerabilities, follow `SECURITY.md` instead of posting publicly.
+        Do not include `config.json`, `state.json`, `records/`, private chat/app files, personal home paths, or real disk UUIDs.
+  - type: input
+    id: version
+    attributes:
+      label: DiskBridge version
+      description: Version shown in 盘桥 → 关于盘桥, or commit SHA for source builds.
+      placeholder: e.g. 2.1.0 (GitHub DMG or local build)
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: e.g. macOS 15.x / Mac mini (Apple Silicon)
+    validations:
+      required: true
+  - type: input
+    id: storage
+    attributes:
+      label: External drive filesystem and connection
+      description: Do not include volume UUIDs or serial numbers.
+      placeholder: e.g. External SSD, APFS, USB-C 10Gbps
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected workflow
+      options:
+        - Initial migration
+        - Acceptance / original backup cleanup
+        - Auto-mount / reconnect
+        - Safe unmount / eject
+        - Restore to internal storage
+        - Retained external copy cleanup
+        - App discovery / size scanning
+        - Permissions / LaunchAgent
+        - UI / preview mode
+        - Build / packaging
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Clear steps needed to trigger the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized logs or screenshots
+      description: Review attachments carefully to remove usernames, personal paths, disk UUIDs, and private app content.
