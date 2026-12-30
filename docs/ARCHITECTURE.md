@@ -1,13 +1,14 @@
 # 架构
 
-DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启动参数承载三种入口：原生管理窗口、`--background` 菜单栏以及 `--agent` 后台任务服务。没有 Python 进程、第三方守护程序或网络监听。
+DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启动参数承载主要入口：原生管理窗口、`--background` 菜单栏、`--agent` 后台任务服务，以及独立的 `--preview` 内存模拟预览模式（另提供 `--install` 与 `--diagnose` 用于登录项登记和命令行诊断）。没有 Python 进程、第三方守护程序或网络监听。
 
 | 文件 | 职责 |
 | --- | --- |
-| `Main.swift` | AppKit 生命周期、窗口、菜单栏、启动授权引导 |
-| `UI/` / `Model.swift` | SwiftUI 页面、Apple 原生组件、交互状态和本地任务请求 |
+| `Main.swift` | AppKit 生命周期、窗口、菜单栏、启动授权引导及命令行入口（含 `--preview`） |
+| `UI/` / `Model.swift` | 模块化 SwiftUI 视图、预览模拟数据、交互状态与本地任务请求 |
 | `Core.swift` | 原子 JSON、任务进度、操作锁、系统命令、目录清单与 SHA-256 |
-| `Catalog.swift` | 按应用标识和容器扫描应用与候选数据目录 |
+| `Catalog.swift` | 按应用标识和容器扫描应用与候选数据目录（含微小目录识别） |
+| `Measurements.swift` | 外置卷元数据占用读取与按需后台目录大小统计（写任务期间自动让行） |
 | `Migration.swift` | 单目录迁移、切换、挂载、还原、原件清理的持久检查点 |
 | `Service.swift` | 本地任务收件箱、读取队列、串行写队列、多目录任务与历史 |
 | `Jobs.swift` | 自动挂载、等待重试、自动打开去重、外置副本核验清理 |
@@ -32,7 +33,7 @@ DiskBridge 是单一的 macOS Swift 可执行程序，应用包通过不同启�
 
 ## 系统集成
 
-使用系统自带的 `diskutil`、`hdiutil`、`ditto`、`launchctl` 等工具，并以独立参数调用，避免将路径交给 shell 解释。新版系统优先创建单文件 ASIF 稀疏镜像并通过 `diskutil image attach --mountOptions noatime` 挂载与 `diskutil eject` 卸载；旧系统兼容 64 MB band 的 `SPARSEBUNDLE` 与 `hdiutil` 路径，同时自动识别已有 `Data.asif` 与 `Data.sparsebundle` 镜像。
+使用系统自带的 `diskutil`、`hdiutil`、`ditto`、`launchctl` 等工具，并以独立参数调用，避免将路径交给 shell 解释。系统支持 `ASIF` 时优先创建单文件 `Data.asif` 稀疏镜像并通过 `diskutil image attach --mountOptions noatime` 挂载、写入 `.metadata_never_index` 屏蔽索引与 `diskutil eject` 卸载；旧系统兼容 64 MB band 的 `Data.sparsebundle` 与 `hdiutil` 路径，同时自动识别已有两类镜像。
 
 登录任务标签保留早期版本的 `com.local.appdatamount` 名称以兼容已有安装。任务是否属于当前数据根目录必须通过元信息检查，不能覆盖其他实例的登录项。
 
